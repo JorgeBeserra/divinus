@@ -14,6 +14,9 @@ int jpeg_init() {
 #if defined(__arm__) && !defined(__ARM_PCS_VFP)
         case HAL_PLATFORM_AK: goto active;
         case HAL_PLATFORM_GM: goto active;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM: goto active;
+#endif
 #elif defined(__mips__)
         case HAL_PLATFORM_T31:
             if (app_config.mjpeg_enable) goto active;
@@ -89,6 +92,9 @@ void jpeg_deinit() {
 #elif defined(__arm__) && !defined(__ARM_PCS_VFP)
         case HAL_PLATFORM_AK:  goto active;
         case HAL_PLATFORM_GM:  goto active;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  goto active;
+#endif
         case HAL_PLATFORM_V1:  v1_video_destroy(jpeg_index); break;
         case HAL_PLATFORM_V2:  v2_video_destroy(jpeg_index); break;
         case HAL_PLATFORM_V3:  v3_video_destroy(jpeg_index); break;
@@ -142,6 +148,9 @@ int jpeg_get(short width, short height, char quality, char grayscale,
 #elif defined(__arm__) && !defined(__ARM_PCS_VFP)
         case HAL_PLATFORM_AK:  ret = ak_video_snapshot_grab(jpeg_index, jpeg); break;
         case HAL_PLATFORM_GM:  ret = gm_video_snapshot_grab(width, height, quality, jpeg); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  ret = xm_video_snapshot_grab(quality, jpeg); break;
+#endif
         case HAL_PLATFORM_V1:  ret = v1_video_snapshot_grab(jpeg_index, jpeg); break;
         case HAL_PLATFORM_V2:  ret = v2_video_snapshot_grab(jpeg_index, jpeg); break;
         case HAL_PLATFORM_V3:  ret = v3_video_snapshot_grab(jpeg_index, jpeg); break;

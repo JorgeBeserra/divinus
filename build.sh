@@ -3,7 +3,7 @@ DL="https://github.com/OpenIPC/firmware/releases/download/toolchain"
 EXT="tgz"
 PRE="linux"
 
-toolchain() {
+fetch() {
 	if [ ! -e toolchain/$1 ]; then
 		wget -c -q $DL/$1.$EXT -P $PWD 2>/dev/null || curl -L -s -o $PWD/$1.$EXT $DL/$1.$EXT
 		mkdir -p toolchain/$1
@@ -15,7 +15,25 @@ toolchain() {
 		fi
 		rm -f $1.$EXT
 	fi
-	make -j $(nproc) -C src CC=$PWD/toolchain/$1/bin/$2-$PRE-gcc OPT="$OPT $3"
+}
+
+toolchain() {
+	fetch $1
+	make -j $(nproc) -C src CC=$PWD/toolchain/$1/bin/$2-$PRE-gcc OPT="$OPT $3" LIBS="$LIBS"
+}
+
+# libxmv200 (OpenIPC/openxiongmai, MIT), linked statically into the
+# Xiongmai V200 build: XMV200_DIR is a checkout of openxiongmai, cloned
+# beside the toolchains when not given
+xmv200() {
+	XMV200_DIR=${XMV200_DIR:-$PWD/toolchain/openxiongmai}
+	if [ ! -e $XMV200_DIR ]; then
+		git clone --depth 1 https://github.com/OpenIPC/openxiongmai $XMV200_DIR || exit 1
+	fi
+	LIB=$XMV200_DIR/libraries/libxmv200
+	make -j $(nproc) -C $LIB CROSS_COMPILE=$PWD/toolchain/$1/bin/arm-openipc-linux-musleabi- || exit 1
+	OPT="$OPT -DHAL_XM -I$LIB"
+	LIBS="$LIB/libxmv200.a -lpthread -lm"
 }
 
 if [ "$2" = "debug" ]; then
@@ -36,6 +54,10 @@ elif [ "$1" = "arm-musl3" ] || [ "$1" = "hisi-v2a" ] || [ "$1" = "hisi-v3a" ]; t
     toolchain toolchain.hisilicon-hi3516av100 arm
 elif [ "$1" = "arm-musl4" ] || [ "$1" = "hisi-v4" ]; then
     toolchain toolchain.hisilicon-hi3516ev200 arm
+elif [ "$1" = "xm232" ] || [ "$1" = "xiongmai-v200" ]; then
+	fetch toolchain.xiongmai-xm530
+	xmv200 toolchain.xiongmai-xm530
+	toolchain toolchain.xiongmai-xm530 arm
 elif [ "$1" = "ak39xx" ]; then
 	toolchain toolchain.anyka-ak3918ev300 arm
 elif [ "$1" = "arm9-musl3" ] || [ "$1" = "hisi-v1" ]; then
@@ -68,7 +90,7 @@ elif [ "$1" = "riscv64-musl" ] || [ "$1" = "cvitek" ]; then
 	toolchain riscv64-lp64d--musl--stable-2024.05-1 riscv64
 else
 	echo "Usage: $0 [arm-glibc|arm-musl3|arm-musl4|arm9-glibc|arm9-musl3|arm9-musl4|arm9-uclibc|"
-        echo "           armhf-glibc|armhf-musl|armhf-uclibc|armv6-musl|mips-musl|riscv64-musl|ak39xx|cvitek|gm813x|"
+        echo "           armhf-glibc|armhf-musl|armhf-uclibc|armv6-musl|mips-musl|riscv64-musl|ak39xx|cvitek|gm813x|xm232|"
         echo "           hisi-v1|hisi-v2|hisi-v2a|hisi-v3|hisi-v3a|hisi-v4|hisi-v4a|fhan-v1|fhan-v2|inge-t31|rv11xx|"
         echo "           star6|star6e] (debug)"
 	rm -f .previous
