@@ -370,6 +370,9 @@ int xm_video_create(char index, hal_vidconfig *config)
                 case HAL_VIDMODE_QP:  rc.mode = XMV200_RC_FIXQP; break;
                 default:              rc.mode = XMV200_RC_VBR; break;
             }
+            /* the engine keeps each macroblock within 5 of this, so the
+             * floor keeps a still scene from spending the whole rate */
+            rc.qp_min = 22;
             rc.kbps = config->mode == HAL_VIDMODE_CBR ? config->bitrate :
                 MAX(config->bitrate, config->maxBitrate);
             if (xmv200_venc_set_rc(c->venc, &rc))
@@ -431,12 +434,15 @@ int xm_video_destroy_all(void)
     return EXIT_SUCCESS;
 }
 
+/* Taken by the video thread before its next picture: the RTSP server asks
+ * from under its own locks, which the video thread's sends take, so this
+ * must not wait on _xm_mtx */
+static volatile char _xm_idr_req[XM_VENC_CHN_NUM];
+
 void xm_video_request_idr(char index)
 {
-    pthread_mutex_lock(&_xm_mtx);
-    if (_xm_chn[index].venc)
-        xmv200_venc_request_idr(_xm_chn[index].venc);
-    pthread_mutex_unlock(&_xm_mtx);
+    if (index >= 0 && index < XM_VENC_CHN_NUM)
+        _xm_idr_req[(int)index] = 1;
 }
 
 /* The video thread takes the next picture of the snapshot stream and
@@ -552,6 +558,10 @@ void *xm_video_thread(void)
 
             if (!xm_state[i].enable || c->stream != (int)f.chn)
                 continue;
+            if (c->venc && _xm_idr_req[(int)i]) {
+                _xm_idr_req[(int)i] = 0;
+                xmv200_venc_request_idr(c->venc);
+            }
             if (c->venc) {
                 /* the encoder runs on every picture of its stream, bound
                  * or not: its references stay in step */

@@ -1,0 +1,6 @@
+chip xm232
+fps 12
+sensor SC2331 bus=0 addr=0x30 width=1920 height=1080
+sensor SC2331 bus=0 addr=0x32 x0=2 y0=0 width=1920 height=1080 vi_idx=1 dvp=1
+stream 1920x1080 sensors=1
+stream 640x360 sensors=1

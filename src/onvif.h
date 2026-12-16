@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/select.h>
+#include <stdlib.h>
+#include <time.h>
 
 #include "app_config.h"
 #include "network.h"
@@ -24,3 +26,13 @@ void onvif_respond_snapshot(char *response, int *respLen);
 void onvif_respond_stream(char *response, int *respLen);
 void onvif_respond_systemtime(char *response, int *respLen);
 void onvif_respond_videosources(char *response, int *respLen);
+const char *onvif_ptz_profile_conf(void);
+bool onvif_respond_ptz(const char *action, const char *soap, char *response, int *respLen);
+bool onvif_respond_device_extra(const char *action, const char *soap, char *response, int *respLen);
+void onvif_respond_mediaprofile_one(char *response, int *respLen);
+bool onvif_respond_events(const char *action, const char *soap, char *response, int *respLen);
+bool onvif_respond_media2(const char *action, const char *soap, char *response, int *respLen);
+bool onvif_is_media2(const char *soap, const char *action);
+void onvif_stream_uri(char *uri, int len, int stream);
+bool onvif_set_systemtime(const char *soap);
+extern const char onvifgood[];

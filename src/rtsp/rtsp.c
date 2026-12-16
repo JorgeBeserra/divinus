@@ -6,6 +6,7 @@
 #include <netdb.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <unistd.h>
 #include "rtsp_server.h"
 #include "common.h"
 #include "rtsp.h"
@@ -418,7 +419,9 @@ static int __message_proc_sock(struct list_t *e, void *p)
         char header = 0, isAuthValid = 0, badTrack = 0, *tok, *last;
         unsigned long long session_id;
         /* parse line by line. hereafter parser is switched according to the finite state machine */
+        int rtspdbg = !access("/tmp/onvif_debug", F_OK);
         while (__read_line(con, buf)) {
+            if (rtspdbg) fprintf(stderr, "[rtsp] < %s\n", buf);
             if (header < 1) {
                 con->track_id = 0;
                 if (SCMP(__STR_OPTIONS, buf))            { con->method = __METHOD_OPTIONS;
@@ -451,7 +454,7 @@ static int __message_proc_sock(struct list_t *e, void *p)
              } else if (SCMP(__STR_CSEQ, buf)) {
                 ASSERT(tok = strtok_r(buf, ": ", &last), goto error);
                 ASSERT(tok = strtok_r(NULL, ": ", &last), goto error);
-                ASSERT((con->cseq = atoi(tok)) > 0, goto error);
+                ASSERT((con->cseq = atoi(tok)) >= 0, goto error); /* LIVE555 antigo (DVR XM) começa em CSeq 0 */
                 con->parser_state = __PARSER_S_CSEQ;
             } else if (SCMP(__STR_RANGE, buf)) {
                 con->parser_state = __PARSER_S_RANGE;
@@ -791,6 +794,10 @@ static inline int __accept_proc_sock(rtsp_handle h, int server_fd, struct sock_s
                         return FAILURE;}));
             return SUCCESS;
         }
+
+        if (!access("/tmp/onvif_debug", F_OK))
+            fprintf(stderr, "[rtsp] client %s:%d connected\n",
+                inet_ntoa(from_addr.sin_addr), ntohs(from_addr.sin_port));
 
         /* set server fd to non-blocking */
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);

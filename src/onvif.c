@@ -1,4 +1,5 @@
 #include "onvif.h"
+#include "ptz.h"
 
 IMPORT_STR(.rodata, "../res/onvif/capabilities.xml", capabilitiesxml);
 extern const char capabilitiesxml[];
@@ -122,11 +123,25 @@ void *onvif_thread(void) {
         if (!CONTAINS(request, "http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe"))
             continue;
 
-        char device_name[64], device_uuid[64], device_url[128], msgid[100] = "";
-        {
-            char uuid[37];
-            uuid_generate(uuid);
-            snprintf(device_uuid, sizeof(device_uuid), "urn:uuid:%s", uuid);
+        char device_name[64], device_url[128], msgid[100] = "";
+        /* One identity for the whole run: a client that probes twice, or
+           hears us on two paths, would list a new uuid as a second camera */
+        static char device_uuid[64];
+        if (!device_uuid[0]) {
+            /* from the MAC, so it also survives a restart; random without one */
+            unsigned int m[6];
+            FILE *f = fopen("/sys/class/net/wlan0/address", "r");
+            if (!f) f = fopen("/sys/class/net/eth0/address", "r");
+            if (f && fscanf(f, "%x:%x:%x:%x:%x:%x", &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6)
+                snprintf(device_uuid, sizeof(device_uuid),
+                    "urn:uuid:d1f1e5a0-0000-4000-8000-%02x%02x%02x%02x%02x%02x",
+                    m[0], m[1], m[2], m[3], m[4], m[5]);
+            else {
+                char uuid[37];
+                uuid_generate(uuid);
+                snprintf(device_uuid, sizeof(device_uuid), "urn:uuid:%s", uuid);
+            }
+            if (f) fclose(f);
         }
         snprintf(device_name, sizeof(device_name), "Divinus");
         char address[INET_ADDRSTRLEN];
@@ -308,14 +323,22 @@ void onvif_respond_capabilities(char *response, int *respLen) {
     memcpy(response, onvifgood, headerLen);
     *respLen = headerLen;
 
-    char address[INET_ADDRSTRLEN];
+    char address[INET_ADDRSTRLEN], events[512] = "";
     network_address(address);
+    /* Some VMS (Multi GIGA) only go on to the stream after trying events:
+       announce the service, whose requests then fail */
+    if (!getenv("DIVINUS_ONVIF_NOEVENTS"))
+        snprintf(events, sizeof(events),
+            "        <tt:Events>\n"
+            "          <tt:XAddr>http://%s:%d/onvif/event_service</tt:XAddr>\n"
+            "          <tt:WSSubscriptionPolicySupport>false</tt:WSSubscriptionPolicySupport>\n"
+            "          <tt:WSPullPointSupport>false</tt:WSPullPointSupport>\n"
+            "          <tt:WSPausableSubscriptionManagerInterfaceSupport>false</tt:WSPausableSubscriptionManagerInterfaceSupport>\n"
+            "        </tt:Events>\n", address, app_config.web_port);
     *respLen += snprintf(response + headerLen, maxLen - headerLen,
         capabilitiesxml,
-        address, app_config.web_port,    // Analytics
         address, app_config.web_port,    // Device
-        address, app_config.web_port,    // Events
-        address, app_config.web_port,    // Imaging
+        events,
         address, app_config.web_port,    // Media
         address, app_config.web_port);   // PTZ
 }
@@ -336,30 +359,44 @@ void onvif_respond_deviceinfo(char *response, int *respLen) {
 void onvif_respond_mediaprofiles(char *response, int *respLen) {
     if (!response || !respLen) return;
 
-    char profile[4096];
+    char profile[12288];
     char profileCnt = 0;
     int profileLen = 0;
 
     if (app_config.mp4_enable) {
         profileLen += sprintf(&profile[profileLen], mediaprofilexml,
-            "MainStream", "profile_1",
+            "MainStream", "000",
             profileCnt + 1, profileCnt + 1,
             app_config.mp4_height, app_config.mp4_width,
             profileCnt + 1, profileCnt + 1,
             app_config.mp4_codecH265 ? "H265" : "H264",
             app_config.mp4_width, app_config.mp4_height,
-            app_config.mp4_fps, app_config.mp4_bitrate);
+            app_config.mp4_fps, app_config.mp4_bitrate, app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2, onvif_ptz_profile_conf());
+        profileCnt++;
+    }
+
+    /* A second H.264 profile on the same stream: VMSs show their grid from
+       the second (sub) profile and leave the tile empty without one */
+    if (app_config.mp4_enable && !app_config.mjpeg_enable && !getenv("DIVINUS_ONVIF_ONEPROFILE")) {
+        profileLen += sprintf(&profile[profileLen], mediaprofilexml,
+            "SubStream", "001",
+            profileCnt + 1, profileCnt + 1,
+            app_config.mp4_height, app_config.mp4_width,
+            profileCnt + 1, profileCnt + 1,
+            app_config.mp4_codecH265 ? "H265" : "H264",
+            app_config.mp4_width, app_config.mp4_height,
+            app_config.mp4_fps, app_config.mp4_bitrate, app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2, onvif_ptz_profile_conf());
         profileCnt++;
     }
 
     if (app_config.mjpeg_enable) {
         profileLen += sprintf(&profile[profileLen], mediaprofilexml,
-            "SubStream", "profile_2",
+            "SubStream", "001",
             profileCnt + 1, profileCnt + 1,
             app_config.mjpeg_height, app_config.mjpeg_width,
             profileCnt + 1, profileCnt + 1,
             "JPEG", app_config.mjpeg_width, app_config.mjpeg_height,
-            app_config.mjpeg_fps, app_config.mjpeg_bitrate);
+            app_config.mjpeg_fps, app_config.mjpeg_bitrate, app_config.mjpeg_fps * 2, onvif_ptz_profile_conf());
         profileCnt++;
     }
 
@@ -398,6 +435,19 @@ void onvif_respond_snapshot(char *response, int *respLen) {
         snapshot_url);
 }
 
+/* The path is ignored by the RTSP server. Xiongmai VMSs (Multi Station,
+   CMS) take the channel and stream from an XM-style path and never open a
+   bare "/" URI, so give them the one their own cameras give. */
+void onvif_stream_uri(char *uri, int len, int stream) {
+    char address[INET_ADDRSTRLEN];
+    network_address(address);
+    if (getenv("DIVINUS_ONVIF_PLAINURI"))
+        snprintf(uri, len, "rtsp://%s:%d/", address, app_config.rtsp_port);
+    else
+        snprintf(uri, len, "rtsp://%s:%d/user=admin_password=_channel=0_stream=%d&amp;onvif=0.sdp?real_stream",
+            address, app_config.rtsp_port, stream);
+}
+
 void onvif_respond_stream(char *response, int *respLen) {
     if (!response || !respLen) return;
 
@@ -406,8 +456,7 @@ void onvif_respond_stream(char *response, int *respLen) {
     network_address(address);
 
     /* Without the RTSP credentials, for the same reason as the snapshot URI. */
-    snprintf(stream_url, sizeof(stream_url), "rtsp://%s:%d/",
-        address, app_config.rtsp_port);
+    onvif_stream_uri(stream_url, sizeof(stream_url), 0);
 
     int maxLen = *respLen;
     int headerLen = strlen(onvifgood);
@@ -419,6 +468,57 @@ void onvif_respond_stream(char *response, int *respLen) {
         stream_url);
 }
 
+static char onvif_time_type[16] = "NTP", onvif_tz[64] = "BRT3";
+
+/* the number in <...name>NUMBER</...name>, whatever the prefix */
+static int onvif_xml_int(const char *xml, const char *name, int *out) {
+    char pat[32];
+    snprintf(pat, sizeof(pat), "%s>", name);
+    const char *p = xml;
+    while ((p = strstr(p, pat))) {
+        if (p > xml && (p[-1] == ':' || p[-1] == '<')) {
+            const char *q = p + strlen(pat);
+            if (*q >= '0' && *q <= '9') { *out = atoi(q); return 1; }
+        }
+        p += strlen(pat);
+    }
+    return 0;
+}
+
+/* SetSystemDateAndTime: a client told "ok" reads the time back and sets it
+   again until it changed, so really set the clock */
+bool onvif_set_systemtime(const char *soap) {
+    if (!soap) return false;
+    const char *t = strstr(soap, "DateTimeType>");
+    if (t) {
+        t += 13;
+        snprintf(onvif_time_type, sizeof(onvif_time_type), "%s",
+            !strncmp(t, "Manual", 6) ? "Manual" : "NTP");
+    }
+    const char *tz = strstr(soap, "TZ>");
+    if (tz && tz[-1] != '/') {
+        tz += 3;
+        int i = 0;
+        while (tz[i] && tz[i] != '<' && i < (int)sizeof(onvif_tz) - 1) { onvif_tz[i] = tz[i]; i++; }
+        onvif_tz[i] = 0;
+        if (!i) strcpy(onvif_tz, "UTC");
+    }
+    const char *u = strstr(soap, "UTCDateTime");
+    if (u && !strncmp(onvif_time_type, "Manual", 6)) {
+        struct tm tm = {0};
+        int Y, M, D, h, m, sec;
+        if (onvif_xml_int(u, "Year", &Y) && onvif_xml_int(u, "Month", &M) && onvif_xml_int(u, "Day", &D) &&
+            onvif_xml_int(u, "Hour", &h) && onvif_xml_int(u, "Minute", &m) && onvif_xml_int(u, "Second", &sec)) {
+            tm.tm_year = Y - 1900; tm.tm_mon = M - 1; tm.tm_mday = D;
+            tm.tm_hour = h; tm.tm_min = m; tm.tm_sec = sec;
+            struct timeval tv = { .tv_sec = timegm(&tm), .tv_usec = 0 };
+            if (tv.tv_sec > 0 && settimeofday(&tv, NULL))
+                HAL_WARNING("onvif", "settimeofday failed\n");
+        }
+    }
+    return true;
+}
+
 void onvif_respond_systemtime(char *response, int *respLen) {
     if (!response || !respLen) return;
 
@@ -426,7 +526,21 @@ void onvif_respond_systemtime(char *response, int *respLen) {
     struct tm *tm_info;
 
     time(&now);
-    tm_info = gmtime(&now);
+    struct tm utc, loc;
+    gmtime_r(&now, &utc);
+    /* POSIX TZ as the clients send it ("UTC3" = 3 h west of UTC): the
+       local time they compare against */
+    long off = 0;
+    const char *z = onvif_tz;
+    while (*z && !((*z >= '0' && *z <= '9') || *z == '+' || *z == '-')) z++;
+    if (*z) {
+        int sign = 1, hh = 0, mm = 0;
+        if (*z == '-') { sign = -1; z++; } else if (*z == '+') z++;
+        if (sscanf(z, "%d:%d", &hh, &mm) >= 1) off = sign * (hh * 3600L + mm * 60L);
+    }
+    time_t lt = now - off;
+    gmtime_r(&lt, &loc);
+    tm_info = &utc;
 
     int maxLen = *respLen;
     int headerLen = strlen(onvifgood);
@@ -434,9 +548,11 @@ void onvif_respond_systemtime(char *response, int *respLen) {
     *respLen = headerLen;
 
     *respLen += snprintf(response + headerLen, maxLen - headerLen,
-        systemtimexml,
+        systemtimexml, getenv("DIVINUS_ONVIF_ECHOTYPE") ? onvif_time_type : "NTP", onvif_tz,
         tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec,
-        tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday);
+        tm_info->tm_year + 1900, tm_info->tm_mon + 1, tm_info->tm_mday,
+        loc.tm_hour, loc.tm_min, loc.tm_sec,
+        loc.tm_year + 1900, loc.tm_mon + 1, loc.tm_mday);
 }
 
 void onvif_respond_videosources(char *response, int *respLen) {
@@ -457,4 +573,409 @@ void onvif_respond_videosources(char *response, int *respLen) {
     *respLen += snprintf(response + headerLen, maxLen - headerLen,
         videosourcesxml,
         framerate, width, height);
+}
+/* PTZ service, over the step motors of /dev/motor (ptz.c) */
+
+#define PTZ_SPACE_VEL "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"
+#define PTZ_SPACE_POS "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"
+#define PTZ_SPACE_TRN "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"
+#define PTZ_SPACE_SPD "http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace"
+
+static const char ptzhead[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\" xmlns:tt=\"http://www.onvif.org/ver10/schema\">"
+    "<s:Body>";
+static const char ptztail[] = "</s:Body></s:Envelope>";
+
+static const char ptzconf[] =
+    "<tt:Name>PTZ</tt:Name><tt:UseCount>1</tt:UseCount>"
+    "<tt:NodeToken>PTZNode_1</tt:NodeToken>"
+    "<tt:DefaultAbsolutePantTiltPositionSpace>" PTZ_SPACE_POS "</tt:DefaultAbsolutePantTiltPositionSpace>"
+    "<tt:DefaultRelativePanTiltTranslationSpace>" PTZ_SPACE_TRN "</tt:DefaultRelativePanTiltTranslationSpace>"
+    "<tt:DefaultContinuousPanTiltVelocitySpace>" PTZ_SPACE_VEL "</tt:DefaultContinuousPanTiltVelocitySpace>"
+    "<tt:DefaultPTZSpeed><tt:PanTilt x=\"0.5\" y=\"0.5\" space=\"" PTZ_SPACE_SPD "\"/></tt:DefaultPTZSpeed>"
+    "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
+    "<tt:PanTiltLimits><tt:Range><tt:URI>" PTZ_SPACE_POS "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:Range></tt:PanTiltLimits>";
+
+static const char ptzspaces[] =
+    "<tt:AbsolutePanTiltPositionSpace><tt:URI>" PTZ_SPACE_POS "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:AbsolutePanTiltPositionSpace>"
+    "<tt:RelativePanTiltTranslationSpace><tt:URI>" PTZ_SPACE_TRN "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:RelativePanTiltTranslationSpace>"
+    "<tt:ContinuousPanTiltVelocitySpace><tt:URI>" PTZ_SPACE_VEL "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:ContinuousPanTiltVelocitySpace>"
+    "<tt:PanTiltSpeedSpace><tt:URI>" PTZ_SPACE_SPD "</tt:URI>"
+    "<tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:PanTiltSpeedSpace>";
+
+const char *onvif_ptz_profile_conf(void) {
+    static char conf[2048];
+    if (!ptz_available()) return "";
+    snprintf(conf, sizeof(conf),
+        "        <tt:PTZConfiguration token=\"PTZC_1\">%s</tt:PTZConfiguration>\n", ptzconf);
+    return conf;
+}
+
+/* x="..." and y="..." of the first <...PanTilt .../> in the body */
+static bool onvif_ptz_pantilt(const char *soap, const char *within, float *x, float *y) {
+    const char *p = soap;
+    if (within && !(p = strstr(p, within))) return false;
+    if (!(p = strstr(p, "PanTilt"))) return false;
+    const char *end = strchr(p, '>');
+    if (!end) return false;
+    const char *px = strstr(p, " x=\""), *py = strstr(p, " y=\"");
+    *x = (px && px < end) ? strtof(px + 4, NULL) : 0;
+    *y = (py && py < end) ? strtof(py + 4, NULL) : 0;
+    return true;
+}
+
+static float ptz_norm(int v, int max) {
+    return max > 0 ? 2.0f * v / max - 1.0f : 0;
+}
+
+static int ptz_denorm(float v, int max) {
+    if (v < -1) v = -1;
+    if (v > 1) v = 1;
+    return (int)((v + 1.0f) * max / 2);
+}
+
+bool onvif_respond_ptz(const char *action, const char *soap, char *response, int *respLen) {
+    char body[4096];
+    int n = -1;
+    float x, y;
+    ptz_state st;
+
+    if (EQUALS(action, "GetServiceCapabilities")) {
+        n = snprintf(body, sizeof(body), "<tptz:GetServiceCapabilitiesResponse>"
+            "<tptz:Capabilities EFlip=\"false\" Reverse=\"false\" GetCompatibleConfigurations=\"false\" MoveStatus=\"true\" StatusPosition=\"true\"/>"
+            "</tptz:GetServiceCapabilitiesResponse>");
+    } else if (EQUALS(action, "GetNodes") || EQUALS(action, "GetNode")) {
+        n = snprintf(body, sizeof(body),
+            "<tptz:%sResponse><tptz:%s token=\"PTZNode_1\" FixedHomePosition=\"true\">"
+            "<tt:Name>PTZNode_1</tt:Name><tt:SupportedPTZSpaces>%s</tt:SupportedPTZSpaces>"
+            "<tt:MaximumNumberOfPresets>0</tt:MaximumNumberOfPresets><tt:HomeSupported>true</tt:HomeSupported>"
+            "</tptz:%s></tptz:%sResponse>",
+            action, EQUALS(action, "GetNodes") ? "PTZNode" : "PTZNode", ptzspaces,
+            "PTZNode", action);
+    } else if (EQUALS(action, "GetConfigurations") || EQUALS(action, "GetConfiguration")) {
+        const char *tag = EQUALS(action, "GetConfigurations") ? "PTZConfiguration" : "PTZConfiguration";
+        n = snprintf(body, sizeof(body),
+            "<tptz:%sResponse><tptz:%s token=\"PTZC_1\">%s</tptz:%s></tptz:%sResponse>",
+            action, tag, ptzconf, tag, action);
+    } else if (EQUALS(action, "GetConfigurationOptions")) {
+        n = snprintf(body, sizeof(body),
+            "<tptz:GetConfigurationOptionsResponse><tptz:PTZConfigurationOptions>"
+            "<tt:Spaces>%s</tt:Spaces><tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>"
+            "</tptz:PTZConfigurationOptions></tptz:GetConfigurationOptionsResponse>", ptzspaces);
+    } else if (EQUALS(action, "ContinuousMove")) {
+        if (!onvif_ptz_pantilt(soap, "Velocity", &x, &y)) x = y = 0;
+        ptz_move(x, y);
+        n = snprintf(body, sizeof(body), "<tptz:ContinuousMoveResponse/>");
+    } else if (EQUALS(action, "Stop")) {
+        ptz_stop();
+        n = snprintf(body, sizeof(body), "<tptz:StopResponse/>");
+    } else if (EQUALS(action, "AbsoluteMove")) {
+        if (!ptz_status(&st) && onvif_ptz_pantilt(soap, "Position", &x, &y))
+            ptz_goto(ptz_denorm(x, st.max_x), ptz_denorm(y, st.max_y));
+        n = snprintf(body, sizeof(body), "<tptz:AbsoluteMoveResponse/>");
+    } else if (EQUALS(action, "RelativeMove")) {
+        if (!ptz_status(&st) && onvif_ptz_pantilt(soap, "Translation", &x, &y))
+            ptz_goto(st.x + (int)(x * st.max_x / 2), st.y + (int)(y * st.max_y / 2));
+        n = snprintf(body, sizeof(body), "<tptz:RelativeMoveResponse/>");
+    } else if (EQUALS(action, "GotoHomePosition")) {
+        if (!ptz_status(&st)) ptz_goto(st.max_x / 2, st.max_y / 2);
+        n = snprintf(body, sizeof(body), "<tptz:GotoHomePositionResponse/>");
+    } else if (EQUALS(action, "GetPresets")) {
+        n = snprintf(body, sizeof(body), "<tptz:GetPresetsResponse/>");
+    } else if (EQUALS(action, "GetStatus")) {
+        if (ptz_status(&st)) memset(&st, 0, sizeof(st));
+        char now[32];
+        time_t t = time(NULL);
+        strftime(now, sizeof(now), "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+        n = snprintf(body, sizeof(body),
+            "<tptz:GetStatusResponse><tptz:PTZStatus>"
+            "<tt:Position><tt:PanTilt x=\"%.3f\" y=\"%.3f\" space=\"" PTZ_SPACE_POS "\"/></tt:Position>"
+            "<tt:MoveStatus><tt:PanTilt>%s</tt:PanTilt></tt:MoveStatus>"
+            "<tt:UtcTime>%s</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>",
+            ptz_norm(st.x, st.max_x), ptz_norm(st.y, st.max_y),
+            st.action == 0xffff ? "IDLE" : "MOVING", now);
+    }
+    if (n < 0) return false;
+
+    int maxLen = *respLen;
+    int headerLen = strlen(onvifgood);
+    memcpy(response, onvifgood, headerLen);
+    *respLen = headerLen + snprintf(response + headerLen, maxLen - headerLen,
+        "%s%s%s", ptzhead, body, ptztail);
+    return true;
+}
+
+static void onvif_wrap(char *response, int *respLen, const char *ns, const char *body) {
+    int maxLen = *respLen;
+    int headerLen = strlen(onvifgood);
+    memcpy(response, onvifgood, headerLen);
+    *respLen = headerLen + snprintf(response + headerLen, maxLen - headerLen,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" %s "
+        "xmlns:tt=\"http://www.onvif.org/ver10/schema\"><s:Body>%s</s:Body></s:Envelope>",
+        ns, body);
+}
+
+#define NS_TDS "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\" xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\" xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\" xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" xmlns:tr2=\"http://www.onvif.org/ver20/media/wsdl\""
+
+bool onvif_respond_device_extra(const char *action, const char *soap, char *response, int *respLen) {
+    char body[3072], address[INET_ADDRSTRLEN];
+    network_address(address);
+    int p = app_config.web_port;
+
+    if (EQUALS(action, "GetServices")) {
+        static const char svc[] =
+            "<tds:Service><tds:Namespace>%s</tds:Namespace><tds:XAddr>http://%s:%d/onvif/%s</tds:XAddr>"
+            "%s<tds:Version><tt:Major>2</tt:Major><tt:Minor>40</tt:Minor></tds:Version></tds:Service>";
+        bool caps = CONTAINS(soap, "IncludeCapability>true") || CONTAINS(soap, "IncludeCapability>TRUE")
+            || CONTAINS(soap, "IncludeCapability>1");
+        int n = snprintf(body, sizeof(body), "<tds:GetServicesResponse>");
+        n += snprintf(body + n, sizeof(body) - n, svc,
+            "http://www.onvif.org/ver10/device/wsdl", address, p, "device_service",
+            caps ? "<tds:Capabilities><tds:Capabilities>"
+                "<tds:Network IPFilter=\"false\" ZeroConfiguration=\"false\" IPVersion6=\"false\" DynDNS=\"false\"/>"
+                "<tds:Security UsernameToken=\"true\" HttpDigest=\"false\"/>"
+                "<tds:System DiscoveryResolve=\"true\" DiscoveryBye=\"false\" RemoteDiscovery=\"false\" SystemBackup=\"false\" SystemLogging=\"false\" FirmwareUpgrade=\"false\"/>"
+                "</tds:Capabilities></tds:Capabilities>" : "");
+        n += snprintf(body + n, sizeof(body) - n, svc,
+            "http://www.onvif.org/ver10/media/wsdl", address, p, "media_service",
+            caps ? "<tds:Capabilities><trt:Capabilities SnapshotUri=\"false\" Rotation=\"false\">"
+                "<trt:ProfileCapabilities MaximumNumberOfProfiles=\"2\"/>"
+                "<trt:StreamingCapabilities RTPMulticast=\"false\" RTP_TCP=\"true\" RTP_RTSP_TCP=\"true\"/>"
+                "</trt:Capabilities></tds:Capabilities>" : "");
+        if (!getenv("DIVINUS_ONVIF_NOMEDIA2"))
+            n += snprintf(body + n, sizeof(body) - n, svc,
+                "http://www.onvif.org/ver20/media/wsdl", address, p, "media2_service",
+                caps ? "<tds:Capabilities><tr2:Capabilities SnapshotUri=\"true\" Rotation=\"false\" VideoSourceMode=\"false\" OSD=\"false\" Mask=\"false\" SourceMask=\"false\">"
+                    "<tr2:ProfileCapabilities MaximumNumberOfProfiles=\"2\"/>"
+                    "<tr2:StreamingCapabilities RTSPStreaming=\"true\" RTPMulticast=\"false\" RTP_RTSP_TCP=\"true\" NonAggregateControl=\"false\" AutoStartMulticast=\"false\"/>"
+                    "</tr2:Capabilities></tds:Capabilities>" : "");
+        n += snprintf(body + n, sizeof(body) - n, svc,
+            "http://www.onvif.org/ver10/events/wsdl", address, p, "event_service",
+            caps ? "<tds:Capabilities><tev:Capabilities WSSubscriptionPolicySupport=\"false\" WSPullPointSupport=\"true\" WSPausableSubscriptionManagerInterfaceSupport=\"false\"/></tds:Capabilities>" : "");
+        if (ptz_available())
+            n += snprintf(body + n, sizeof(body) - n, svc,
+                "http://www.onvif.org/ver20/ptz/wsdl", address, p, "ptz_service",
+                caps ? "<tds:Capabilities><tptz:Capabilities EFlip=\"false\" Reverse=\"false\"/></tds:Capabilities>" : "");
+        snprintf(body + n, sizeof(body) - n, "</tds:GetServicesResponse>");
+    } else if (EQUALS(action, "GetScopes")) {
+        snprintf(body, sizeof(body), "<tds:GetScopesResponse>"
+            "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/type/video_encoder</tt:ScopeItem></tds:Scopes>"
+            "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/type/ptz</tt:ScopeItem></tds:Scopes>"
+            "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/Profile/Streaming</tt:ScopeItem></tds:Scopes>"
+            "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/name/Divinus</tt:ScopeItem></tds:Scopes>"
+            "</tds:GetScopesResponse>");
+    } else if (EQUALS(action, "GetHostname")) {
+        char host[64] = "camera";
+        gethostname(host, sizeof(host));
+        snprintf(body, sizeof(body), "<tds:GetHostnameResponse><tds:HostnameInformation>"
+            "<tt:FromDHCP>false</tt:FromDHCP><tt:Name>%s</tt:Name></tds:HostnameInformation></tds:GetHostnameResponse>", host);
+    } else if (EQUALS(action, "GetNetworkInterfaces")) {
+        char mac[32] = "00:00:00:00:00:00";
+        FILE *f = fopen("/sys/class/net/wlan0/address", "r");
+        if (f) { if (fscanf(f, "%31s", mac) != 1) strcpy(mac, "00:00:00:00:00:00"); fclose(f); }
+        snprintf(body, sizeof(body), "<tds:GetNetworkInterfacesResponse>"
+            "<tds:NetworkInterfaces token=\"wlan0\"><tt:Enabled>true</tt:Enabled>"
+            "<tt:Info><tt:Name>wlan0</tt:Name><tt:HwAddress>%s</tt:HwAddress><tt:MTU>1500</tt:MTU></tt:Info>"
+            "<tt:IPv4><tt:Enabled>true</tt:Enabled><tt:Config><tt:Manual><tt:Address>%s</tt:Address>"
+            "<tt:PrefixLength>24</tt:PrefixLength></tt:Manual><tt:DHCP>true</tt:DHCP></tt:Config></tt:IPv4>"
+            "</tds:NetworkInterfaces></tds:GetNetworkInterfacesResponse>", mac, address);
+    } else
+        return false;
+
+    onvif_wrap(response, respLen, NS_TDS, body);
+    return true;
+}
+
+void onvif_respond_mediaprofile_one(char *response, int *respLen) {
+    int maxLen = *respLen;
+    onvif_respond_mediaprofiles(response, respLen);
+    /* the first profile, as GetProfileResponse/Profile */
+    char *r;
+    while ((r = strstr(response, "GetProfilesResponse")))
+        memmove(r + 10, r + 11, strlen(r + 11) + 1);
+    char *first = strstr(response, "<trt:Profiles");
+    if (first) {
+        memmove(first + 12, first + 13, strlen(first + 13) + 1);
+        char *end = strstr(first, "</trt:Profiles>");
+        if (end) {
+            char *tail = strstr(end, "</trt:GetProfileResponse>");
+            memcpy(end, "</trt:Profile>", 14);
+            if (tail) memmove(end + 14, tail, strlen(tail) + 1);
+        }
+    }
+    *respLen = strlen(response);
+    (void)maxLen;
+}
+
+/* Events: no event source here, but some VMS (Multi GIGA) only go on to the
+   stream once a subscription has been made, so take it and pull nothing */
+#define NS_EV "xmlns:tev=\"http://www.onvif.org/ver10/events/wsdl\" " \
+    "xmlns:wsnt=\"http://docs.oasis-open.org/wsn/b-2\" xmlns:wsa=\"http://www.w3.org/2005/08/addressing\" " \
+    "xmlns:wstop=\"http://docs.oasis-open.org/wsn/t-1\""
+
+bool onvif_respond_events(const char *action, const char *soap, char *response, int *respLen) {
+    char body[2048], address[INET_ADDRSTRLEN], now[32], end[32];
+    time_t t = time(NULL), te = t + 600;
+    strftime(now, sizeof(now), "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+    strftime(end, sizeof(end), "%Y-%m-%dT%H:%M:%SZ", gmtime(&te));
+    network_address(address);
+    (void)soap;
+
+    if (EQUALS(action, "CreatePullPointSubscription")) {
+        snprintf(body, sizeof(body), "<tev:CreatePullPointSubscriptionResponse>"
+            "<tev:SubscriptionReference><wsa:Address>http://%s:%d/onvif/event_service</wsa:Address></tev:SubscriptionReference>"
+            "<wsnt:CurrentTime>%s</wsnt:CurrentTime><wsnt:TerminationTime>%s</wsnt:TerminationTime>"
+            "</tev:CreatePullPointSubscriptionResponse>", address, app_config.web_port, now, end);
+    } else if (EQUALS(action, "Subscribe")) {
+        snprintf(body, sizeof(body), "<wsnt:SubscribeResponse>"
+            "<wsnt:SubscriptionReference><wsa:Address>http://%s:%d/onvif/event_service</wsa:Address></wsnt:SubscriptionReference>"
+            "<wsnt:CurrentTime>%s</wsnt:CurrentTime><wsnt:TerminationTime>%s</wsnt:TerminationTime>"
+            "</wsnt:SubscribeResponse>", address, app_config.web_port, now, end);
+    } else if (EQUALS(action, "PullMessages")) {
+        snprintf(body, sizeof(body), "<tev:PullMessagesResponse>"
+            "<tev:CurrentTime>%s</tev:CurrentTime><tev:TerminationTime>%s</tev:TerminationTime>"
+            "</tev:PullMessagesResponse>", now, end);
+    } else if (EQUALS(action, "Renew")) {
+        snprintf(body, sizeof(body), "<wsnt:RenewResponse><wsnt:TerminationTime>%s</wsnt:TerminationTime>"
+            "<wsnt:CurrentTime>%s</wsnt:CurrentTime></wsnt:RenewResponse>", end, now);
+    } else if (EQUALS(action, "Unsubscribe")) {
+        snprintf(body, sizeof(body), "<wsnt:UnsubscribeResponse/>");
+    } else if (EQUALS(action, "SetSynchronizationPoint")) {
+        snprintf(body, sizeof(body), "<tev:SetSynchronizationPointResponse/>");
+    } else if (EQUALS(action, "GetServiceCapabilities")) {
+        snprintf(body, sizeof(body), "<tev:GetServiceCapabilitiesResponse><tev:Capabilities "
+            "WSSubscriptionPolicySupport=\"false\" WSPullPointSupport=\"true\" "
+            "WSPausableSubscriptionManagerInterfaceSupport=\"false\" MaxNotificationProducers=\"1\" "
+            "MaxPullPoints=\"4\"/></tev:GetServiceCapabilitiesResponse>");
+    } else if (EQUALS(action, "GetEventProperties")) {
+        snprintf(body, sizeof(body), "<tev:GetEventPropertiesResponse>"
+            "<tev:TopicNamespaceLocation>http://www.onvif.org/onvif/ver10/topics/topicns.xml</tev:TopicNamespaceLocation>"
+            "<wsnt:FixedTopicSet>true</wsnt:FixedTopicSet><wstop:TopicSet/>"
+            "<wsnt:TopicExpressionDialect>http://www.onvif.org/ver10/tev/topicExpression/ConcreteSet</wsnt:TopicExpressionDialect>"
+            "<tev:MessageContentFilterDialect>http://www.onvif.org/ver10/tev/messageContentFilter/ItemFilter</tev:MessageContentFilterDialect>"
+            "<tev:MessageContentSchemaLocation>http://www.onvif.org/onvif/ver10/schema/onvif.xsd</tev:MessageContentSchemaLocation>"
+            "</tev:GetEventPropertiesResponse>");
+    } else
+        return false;
+
+    onvif_wrap(response, respLen, NS_EV, body);
+    return true;
+}
+
+/* ---- Media2 (ver20/media) ---- */
+#define NS_TR2 "xmlns:tr2=\"http://www.onvif.org/ver20/media/wsdl\""
+
+/* true when the element <prefix:action> of the request is in the Media2
+   namespace: some clients send Media2 calls to the Media1 address */
+bool onvif_is_media2(const char *soap, const char *action) {
+    if (!soap || !action) return false;
+    const char *p = soap;
+    while ((p = strstr(p, action))) {
+        const char *lt = p;
+        while (lt > soap && *lt != '<' && *lt != '/' && *lt != ' ' && *lt != '>') lt--;
+        if (*lt == '<' && (p[strlen(action)] == '>' || p[strlen(action)] == ' ' || p[strlen(action)] == '/')) {
+            char want[64];
+            int plen = (int)(p - lt - 1);
+            if (plen > 0 && p[-1] == ':' && plen - 1 < 40)
+                snprintf(want, sizeof(want), "xmlns:%.*s=\"", plen - 1, lt + 1);
+            else
+                snprintf(want, sizeof(want), "xmlns=\"");
+            const char *ns = strstr(soap, want);
+            return ns && !strncmp(ns + strlen(want), "http://www.onvif.org/ver20/media/wsdl", 37);
+        }
+        p += strlen(action);
+    }
+    return false;
+}
+
+static int m2_vsc(char *b, int max, const char *tag, int i, int w, int h) {
+    return snprintf(b, max,
+        "<%s token=\"VSC_%d\"><tt:Name>VideoSourceConfig_%d</tt:Name><tt:UseCount>1</tt:UseCount>"
+        "<tt:SourceToken>VideoSource_1</tt:SourceToken><tt:Bounds x=\"0\" y=\"0\" width=\"%d\" height=\"%d\"/></%s>",
+        tag, i, i, w, h, tag);
+}
+
+static int m2_vec(char *b, int max, const char *tag, int i) {
+    int gop = app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2;
+    return snprintf(b, max,
+        "<%s token=\"VEC_%d\" GovLength=\"%d\" Profile=\"Main\"><tt:Name>VideoEncoderConfig_%d</tt:Name>"
+        "<tt:UseCount>1</tt:UseCount><tt:Encoding>%s</tt:Encoding>"
+        "<tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>"
+        "<tt:RateControl ConstantBitRate=\"%s\"><tt:FrameRateLimit>%d</tt:FrameRateLimit><tt:BitrateLimit>%d</tt:BitrateLimit></tt:RateControl>"
+        "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+        "<tt:Port>0</tt:Port><tt:TTL>0</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+        "<tt:Quality>5</tt:Quality></%s>",
+        tag, i, gop, i, app_config.mp4_codecH265 ? "H265" : "H264",
+        app_config.mp4_width, app_config.mp4_height,
+        app_config.mp4_mode == HAL_VIDMODE_CBR ? "true" : "false",
+        app_config.mp4_fps, app_config.mp4_bitrate, tag);
+}
+
+bool onvif_respond_media2(const char *action, const char *soap, char *response, int *respLen) {
+    char body[8192], address[INET_ADDRSTRLEN];
+    int n = 0, max = sizeof(body);
+    network_address(address);
+    (void)soap;
+
+    if (EQUALS(action, "GetProfiles") || EQUALS(action, "GetProfile")) {
+        n += snprintf(body + n, max - n, "<tr2:GetProfilesResponse>");
+        if (app_config.mp4_enable) {
+            n += snprintf(body + n, max - n,
+                "<tr2:Profiles token=\"000\" fixed=\"true\"><tr2:Name>MainStream</tr2:Name><tr2:Configurations>");
+            n += m2_vsc(body + n, max - n, "tr2:VideoSource", 1, app_config.mp4_width, app_config.mp4_height);
+            n += m2_vec(body + n, max - n, "tr2:VideoEncoder", 1);
+            if (ptz_available())
+                n += snprintf(body + n, max - n, "<tr2:PTZ token=\"PTZC_1\">%s</tr2:PTZ>", ptzconf);
+            n += snprintf(body + n, max - n, "</tr2:Configurations></tr2:Profiles>");
+            if (!getenv("DIVINUS_ONVIF_ONEPROFILE")) {
+                n += snprintf(body + n, max - n,
+                    "<tr2:Profiles token=\"001\" fixed=\"true\"><tr2:Name>SubStream</tr2:Name><tr2:Configurations>");
+                n += m2_vsc(body + n, max - n, "tr2:VideoSource", 1, app_config.mp4_width, app_config.mp4_height);
+                n += m2_vec(body + n, max - n, "tr2:VideoEncoder", 2);
+                if (ptz_available())
+                    n += snprintf(body + n, max - n, "<tr2:PTZ token=\"PTZC_1\">%s</tr2:PTZ>", ptzconf);
+                n += snprintf(body + n, max - n, "</tr2:Configurations></tr2:Profiles>");
+            }
+        }
+        snprintf(body + n, max - n, "</tr2:GetProfilesResponse>");
+    } else if (EQUALS(action, "GetStreamUri")) {
+        char uri[256];
+        onvif_stream_uri(uri, sizeof(uri), soap && strstr(soap, ">001<") ? 1 : 0);
+        snprintf(body, max, "<tr2:GetStreamUriResponse><tr2:Uri>%s</tr2:Uri></tr2:GetStreamUriResponse>", uri);
+    } else if (EQUALS(action, "GetSnapshotUri")) {
+        snprintf(body, max, "<tr2:GetSnapshotUriResponse><tr2:Uri>http://%s:%d/image.jpg</tr2:Uri></tr2:GetSnapshotUriResponse>",
+            address, app_config.web_port);
+    } else if (EQUALS(action, "GetVideoSourceConfigurations")) {
+        n += snprintf(body + n, max - n, "<tr2:GetVideoSourceConfigurationsResponse>");
+        n += m2_vsc(body + n, max - n, "tr2:Configurations", 1, app_config.mp4_width, app_config.mp4_height);
+        snprintf(body + n, max - n, "</tr2:GetVideoSourceConfigurationsResponse>");
+    } else if (EQUALS(action, "GetVideoEncoderConfigurations")) {
+        n += snprintf(body + n, max - n, "<tr2:GetVideoEncoderConfigurationsResponse>");
+        n += m2_vec(body + n, max - n, "tr2:Configurations", 1);
+        snprintf(body + n, max - n, "</tr2:GetVideoEncoderConfigurationsResponse>");
+    } else if (EQUALS(action, "GetServiceCapabilities")) {
+        snprintf(body, max, "<tr2:GetServiceCapabilitiesResponse><tr2:Capabilities SnapshotUri=\"true\" Rotation=\"false\" "
+            "VideoSourceMode=\"false\" OSD=\"false\" Mask=\"false\" SourceMask=\"false\">"
+            "<tr2:ProfileCapabilities MaximumNumberOfProfiles=\"2\" ConfigurationsSupported=\"VideoSource VideoEncoder%s\"/>"
+            "<tr2:StreamingCapabilities RTSPStreaming=\"true\" RTPMulticast=\"false\" RTP_RTSP_TCP=\"true\" "
+            "NonAggregateControl=\"false\" AutoStartMulticast=\"false\"/></tr2:Capabilities></tr2:GetServiceCapabilitiesResponse>",
+            ptz_available() ? " PTZ" : "");
+    } else if (EQUALS(action, "SetSynchronizationPoint")) {
+        snprintf(body, max, "<tr2:SetSynchronizationPointResponse/>");
+    } else
+        return false;
+
+    onvif_wrap(response, respLen, NS_TR2, body);
+    return true;
 }

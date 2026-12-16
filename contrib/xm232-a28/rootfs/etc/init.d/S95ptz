@@ -1,0 +1,46 @@
+#!/bin/sh
+# A28 (XM232): vídeo da lente PTZ (SC2331 0x32, DVP) por RTSP com o Divinus.
+# O ISP é o programa "isp" do firmware original (uClibc), num chroot em /tmp.
+# Para desligar: touch /etc/ptz.disable   Logs: /tmp/ptz.log /tmp/divinus.log /tmp/isp_out.txt
+D=/usr/lib/ptz; ST=/tmp/ptzst; L=/tmp/ptz.log
+
+start() {
+	[ -f /etc/ptz.disable ] && { echo "ptz: desligado (/etc/ptz.disable)"; return 0; }
+	{
+	for m in open_XmVtaMte open_dma open_adc open_i2s open_acodec open_hevc open_venc open_rgn open_vi_mu open_isp open_ddr open_log open_sys open_vb open_mmz open_i2c; do rmmod $m 2>/dev/null; done
+	sh $D/pinos_sensor.sh
+	rm -rf $ST; cp -a $D/st $ST
+	MEM_OS=$(sed -n 's/.*mem=\([0-9]*\)M.*/\1/p' /proc/cmdline); [ -n "$MEM_OS" ] || MEM_OS=32
+	MS=$(printf "0x%x" $((0x80000000 + MEM_OS*0x100000))); ML=$(printf "0x%x" $(((64-MEM_OS)*0x100000 - 0x9000)))
+	M=$ST/var/modules
+	insmod $M/i2c.ko && insmod $M/mmz.ko mmz_start=$MS mmz_size=$ML && insmod $M/vb.ko && insmod $M/sys.ko && insmod $M/log.ko && insmod $M/ddr.ko && insmod $M/isp.ko && insmod $M/vi_mu.ko sensor_max=2 mode=0 line=0 && insmod $M/rgn.ko && insmod $M/venc.ko && insmod $M/hevc.ko && echo "ptz: modulos ok"
+	insmod /lib/modules/$(uname -r)/xiongmai/adc.ko; insmod $D/kmotor.ko IIC_SCL=10 IIC_SDA=35 IIC_EN=90 pin_antitone1=2 auto_test=0
+	mdev -s 2>/dev/null
+	$D/mmzreset
+	for p in proc sys dev; do mount --bind /$p $ST/$p; done
+	cd /tmp
+	export DIVINUS_ONVIF_ECHOTYPE=1
+	export DIVINUS_ONVIF_NOSETTIME=1
+	export XMV200_TUNINGS=$D XMV200_EXT_ISP=8 XMV200_PTZ=1 XMV200_REGS=0x000=1,0x4d4=5,0x4d8=6,0x4f0=0xd60,0x3d4=1 XMV200_ISP_REPLAY=0
+	start-stop-daemon -S -b -m -p /var/run/divinus.pid -x /bin/sh -- -c "exec $D/divinus > /tmp/divinus.log 2>&1"
+	sleep 2
+	start-stop-daemon -S -b -m -p /var/run/ptz_isp.pid -x /bin/sh -- -c "exec chroot $ST /usr/bin/isp -v p > /tmp/isp_out.txt 2>&1"
+	# a cor (brilho contraste saturacao matiz, 0..100) que o Sofia mandava ao isp: /etc/ptz_cor
+	( for i in $(seq 60); do sleep 1; grep -q "isp_app over" /tmp/isp_out.txt 2>/dev/null && break; done; sleep 3
+	  $D/ispcor $(cat /etc/ptz_cor 2>/dev/null || echo 50 50 65 50) ) >> $L 2>&1 &
+	} > $L 2>&1
+	echo "ptz: iniciado (rtsp://<ip>:554/)"
+}
+
+stop() {
+	start-stop-daemon -K -p /var/run/divinus.pid 2>/dev/null
+	start-stop-daemon -K -p /var/run/ptz_isp.pid 2>/dev/null
+	killall divinus isp 2>/dev/null
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) echo "ptz: reinicie a câmera (os módulos de vídeo só sobem limpos no boot)" ;;
+	*) echo "Uso: $0 {start|stop}"; exit 1 ;;
+esac

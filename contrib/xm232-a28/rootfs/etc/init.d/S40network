@@ -1,0 +1,268 @@
+#!/bin/sh
+dev=$(fw_printenv -n wlandev 2>/dev/null)
+[ -n "$dev" ] || read -r dev 2>/dev/null < /etc/wlandev
+mac=$(fw_printenv -n wlanmac)
+net=$(fw_printenv -n netaddr_fallback)
+
+WATCHER=/var/run/network-watch.pid
+ROUTES=/var/run/network-eth0.routes
+FALLBACK=/var/run/network.fallback
+POLL=1
+DOWN_AFTER=2
+SETTLE=5
+
+set_wireless() {
+	path=/etc/wireless
+	if $path/usb "$dev" || $path/sdio "$dev"; then
+		[ -n "$mac" ] && ip link set dev wlan0 address "$mac"
+		if [ -z "$(fw_printenv -n wlanssid 2>/dev/null)" ] && [ ! -s /etc/wlan.conf ]; then
+			[ -e /sys/class/net/eth0 ] && ifup eth0
+			return 0
+		fi
+		if dual; then
+			start_dual wlan0
+			return 0
+		fi
+		ifup wlan0
+	elif $path/modem "$dev"; then
+		ifup usb0
+		ifup eth1
+	elif dual; then
+		start_dual
+		return 0
+	fi
+	[ -e /sys/class/net/eth0 ] && ifconfig eth0 "${net:-192.168.2.10}" hw ether "$(get_mac eth0)" up
+}
+
+dual() {
+	[ -e /sys/class/net/eth0 ] && [ "$(fw_printenv -n netmode 2>/dev/null)" != wifi ]
+}
+
+start_dual() {
+	echo "${net:-192.168.2.10}" > "$FALLBACK"
+	for i in eth0 $1; do
+		c=/proc/sys/net/ipv4/conf/$i
+		[ -w "$c/arp_ignore" ] && echo 1 > "$c/arp_ignore"
+		[ -w "$c/arp_announce" ] && echo 2 > "$c/arp_announce"
+	done
+	ifconfig eth0 hw ether "$(get_mac eth0)" up
+	[ -n "$1" ] && ifup "$1"
+	watch_start
+}
+
+watching() {
+	pid=$(cat "$WATCHER" 2>/dev/null)
+	[ -n "$pid" ] || return 1
+	set -- $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+	[ $# -ge 2 ] || return 1
+	eval "script=\${$(($# - 1))} last=\${$#}"
+	[ "$last" = watch ] && [ "${script##*/}" = "${0##*/}" ]
+}
+
+watch_start() {
+	watching && return 0
+	(
+		trap '' HUP
+		exec sh "$0" watch
+	) </dev/null >/dev/null 2>&1 &
+	echo $! > "$WATCHER"
+}
+
+watch_stop() {
+	if watching; then
+		kill "$pid" 2>/dev/null
+		i=0
+		while kill -0 "$pid" 2>/dev/null && [ $i -lt 10 ]; do
+			i=$((i + 1))
+			sleep 1
+		done
+	fi
+	rm -f "$WATCHER"
+}
+
+dhcp_pid() {
+	upid=$(cat /var/run/udhcpc.eth0.pid 2>/dev/null)
+	[ -n "$upid" ] || return 1
+	comm=
+	read -r comm 2>/dev/null < "/proc/$upid/comm"
+	[ "$comm" = udhcpc ]
+}
+
+eth0_release() {
+	if dhcp_pid; then
+		kill -USR2 "$upid" 2>/dev/null
+		return
+	fi
+	set -- /tmp/resolv.d/*.eth0
+	if [ -e "$1" ]; then
+		interface=eth0 /usr/share/udhcpc/default.script deconfig >/dev/null 2>&1
+		return
+	fi
+	ip -4 route show | grep -E ' dev eth0( |$)' > "$ROUTES.4"
+	ip -6 route show 2>/dev/null | grep -E ' dev eth0( |$)' > "$ROUTES.6"
+	ip -4 route flush dev eth0
+	ip -6 route flush dev eth0 2>/dev/null
+}
+
+routes_back() {
+	[ -s "$ROUTES.$1" ] || return 0
+	grep -v '^default' "$ROUTES.$1" | while read -r r; do ip "-$1" route add $r 2>/dev/null; done
+	grep '^default' "$ROUTES.$1" | while read -r r; do ip "-$1" route add $r 2>/dev/null; done
+}
+
+eth0_restore() {
+	if dhcp_pid; then
+		kill -USR1 "$upid" 2>/dev/null
+		return 1
+	fi
+	if [ -e "$ROUTES.4" ]; then
+		gw=$(awk '$1 == "default" { for (i = 2; i < NF; i++) if ($i == "via") { print $(i + 1); exit } }' "$ROUTES.4")
+		[ -z "$gw" ] || arping -q -c 1 -w 1 -I eth0 "$gw" >/dev/null 2>&1 || return 2
+		routes_back 4
+		routes_back 6
+		rm -f "$ROUTES.4" "$ROUTES.6"
+		return 1
+	fi
+	ifdown -f eth0 >/dev/null 2>&1
+	ifup eth0 >/dev/null 2>&1
+	return 0
+}
+
+link_state() {
+	flags=
+	read -r flags 2>/dev/null < /sys/class/net/eth0/flags
+	if [ -z "$flags" ]; then
+		link=gone
+	elif [ $((flags & 1)) -eq 0 ]; then
+		link=admin
+	else
+		carrier=
+		read -r carrier 2>/dev/null < /sys/class/net/eth0/carrier
+		[ "$carrier" = 1 ] && link=up || link=down
+	fi
+}
+
+watch() {
+	trap '' HUP
+	trap 'rm -f "$WATCHER"; exit 0' TERM INT
+	echo $$ > "$WATCHER"
+	state=pending
+	lost=0
+	renew=
+	while :; do
+		link_state
+		case "$state:$link" in
+		pending:up)
+			ifup eth0
+			state=settling
+			renew=
+			lost=0
+			;;
+		settling:up)
+			state=up
+			if [ -n "$renew" ]; then
+				renew=
+				eth0_restore && state=settling
+			fi
+			lost=0
+			;;
+		settling:down | up:down)
+			lost=$((lost + 1))
+			limit=$DOWN_AFTER
+			[ "$state" = settling ] && limit=$SETTLE
+			if [ $lost -ge $limit ]; then
+				logger -t network "eth0 link lost, taking it down; wlan0 carries the traffic"
+				eth0_release
+				state=down
+				lost=0
+			fi
+			;;
+		down:up)
+			eth0_restore
+			case $? in
+			2) ;;
+			0) state=settling ;;
+			*) state=up ;;
+			esac
+			[ "$state" = down ] ||
+				logger -t network "eth0 link back, bringing it up"
+			lost=0
+			;;
+		up:admin | settling:admin)
+			state=admin
+			;;
+		admin:up | admin:down)
+			state=settling
+			renew=1
+			lost=0
+			;;
+		*:up)
+			lost=0
+			;;
+		esac
+		sleep $POLL
+	done
+}
+
+start() {
+	echo "Starting network..."
+	rm -f "$FALLBACK" "$ROUTES.4" "$ROUTES.6"
+	check_mac
+	ifup lo
+	if [ -n "$dev" ]; then
+		set_wireless
+	elif [ -e /sys/class/net/eth0 ]; then
+		ifup eth0
+	else
+		echo "No wlandev and no eth0: nothing to bring up"
+	fi
+}
+
+netfs_mounted() {
+	[ -r /proc/mounts ] || return 1
+	while read -r _ _ type _; do
+		case "$type" in
+		nfs | nfs4 | cifs | smb3 | smbfs) return 0 ;;
+		esac
+	done < /proc/mounts
+	return 1
+}
+
+stop() {
+	echo "Stopping network..."
+	if [ "$1" = keep-netfs ] && netfs_mounted; then
+		echo "Network filesystems are mounted: the network stays up for them"
+		return 0
+	fi
+	watch_stop
+	rm -f "$FALLBACK" "$ROUTES.4" "$ROUTES.6"
+	ifdown lo
+	ifdown -f wlan0
+	ifdown -f usb0
+	ifdown -f eth1
+	ifdown -f eth0
+}
+
+case "$1" in
+	start)
+		start
+		;;
+
+	stop)
+		stop keep-netfs
+		;;
+
+	restart|reload)
+		stop
+		start
+		;;
+
+	watch)
+		watch
+		;;
+
+	*)
+		echo "Usage: $0 {start|stop|restart|reload}"
+		exit 1
+		;;
+esac

@@ -6,6 +6,8 @@
 
 IMPORT_STR(.rodata, "../res/index.html", indexhtml);
 extern const char indexhtml[];
+IMPORT_STR(.rodata, "../res/ptz.html", ptzhtml);
+extern const char ptzhtml[];
 IMPORT_STR(.rodata, "../res/onvif/badauth.xml", badauthxml);
 extern const char badauthxml[];
 
@@ -151,6 +153,24 @@ int send_to_client(int i, char *buf, ssize_t size) {
 static void send_and_close(int client_fd, char *buf, ssize_t size) {
     send_to_fd(client_fd, buf, size);
     close_socket_fd(client_fd);
+}
+
+/* SOAP clients built on gSOAP want a Content-Length: add it to a reply that
+   has none, before the blank line that ends the header */
+static void send_onvif(int client_fd, char *buf, ssize_t size) {
+    char *end = strstr(buf, "\r\n\r\n");
+    if (!end || strstr(buf, "Content-Length")) {
+        send_and_close(client_fd, buf, size);
+        return;
+    }
+    char head[256];
+    int hlen = end - buf;
+    ssize_t blen = size - hlen - 4;
+    if (hlen > (int)sizeof(head) - 40) hlen = sizeof(head) - 40;
+    memcpy(head, buf, hlen);
+    hlen += sprintf(head + hlen, "\r\nContent-Length: %zd\r\n\r\n", blen);
+    send_to_fd(client_fd, head, hlen);
+    send_and_close(client_fd, end + 4, blen);
 }
 
 void send_http_error(int fd, int code) {
@@ -637,7 +657,7 @@ static bool cross_site_request(void) {
 }
 
 void respond_request(http_request_t *req) {
-    char response[8192] = {0};
+    char response[16384] = {0};
     int respLen = 0;
 
     if (req->clntFd < 0) return;
@@ -659,6 +679,10 @@ void respond_request(http_request_t *req) {
         char *action = onvif_extract_soap_action(req->payload);
         HAL_INFO("onvif", "%sAction: %s%s\n",
             HAL_COLOR("\x1b[32m"), action ? action : "(none)", HAL_COLOR("\x1b[0m"));
+        if ((getenv("DIVINUS_ONVIF_DEBUG") || !access("/tmp/onvif_debug", F_OK)) && req->payload)
+            { const char *b = strstr(req->payload, "Header");
+              if (!b) b = strstr(req->payload, "Body");
+              HAL_INFO("onvif", "%s %s\n%.2000s\n", path, req->method, b ? b : req->payload); }
         if (!action) {
             send_http_error(req->clntFd, 400);
             return;
@@ -673,47 +697,100 @@ void respond_request(http_request_t *req) {
                 "WWW-Authenticate: Digest realm=\"Access the camera services\"\r\n"
                 "Connection: close\r\n\r\n%s",
                 badauthxml);
-            send_and_close(req->clntFd, response, respLen);
+            send_onvif(req->clntFd, response, respLen);
             return;
         }
 
         if (EQUALS(path, "device_service")) {
             if (EQUALS(action, "GetCapabilities")) {
                 onvif_respond_capabilities((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetDeviceInformation")) {
                 onvif_respond_deviceinfo((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            } else if (onvif_respond_device_extra(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            } else if (EQUALS(action, "SetSystemDateAndTime") && !getenv("DIVINUS_ONVIF_NOSETTIME")) {
+                onvif_set_systemtime(req->payload);
+                respLen = sprintf(response, "%s<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+                    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\"><s:Body>"
+                    "<tds:SetSystemDateAndTimeResponse/></s:Body></s:Envelope>", onvifgood);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetSystemDateAndTime")) {
                 onvif_respond_systemtime((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            }
+        } else if (EQUALS(path, "media2_service") ||
+            (EQUALS(path, "media_service") && onvif_is_media2(req->payload, action))) {
+            if (onvif_respond_media2(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
                 return;
             }
         } else if (EQUALS(path, "media_service")) {
             if (EQUALS(action, "GetProfiles")) {
                 onvif_respond_mediaprofiles((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            } else if (EQUALS(action, "GetProfile")) {
+                onvif_respond_mediaprofile_one((char*)response, &respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetSnapshotUri")) {
                 onvif_respond_snapshot((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetStreamUri")) {
                 onvif_respond_stream((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetVideoSources")) {
                 onvif_respond_videosources((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            }
+        } else if (EQUALS(path, "ptz_service")) {
+            if (onvif_respond_ptz(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
                 return;
             }
         }
 
+        /* events, wherever they are sent (one VMS posts them to the device service) */
+        if (onvif_respond_events(action, req->payload, (char*)response, &respLen)) {
+            send_onvif(req->clntFd, response, respLen);
+            return;
+        }
+
+        /* SetSystemDateAndTime stays unsupported (501): the Multi GIGA VMS,
+           told it worked, reads the clock back, finds it unchanged and keeps
+           setting it instead of going on to the stream */
+
         if (!EMPTY(action))
             HAL_WARNING("server", "Unknown ONVIF request: %s->%s\n", path, action);
-        send_http_error(req->clntFd, 501);
+        /* A SOAP fault is what ONVIF asks for, but the Multi GIGA VMS stops
+           at one and goes on after a bare 501: the fault only on request */
+        if (!getenv("DIVINUS_ONVIF_FAULT")) {
+            send_http_error(req->clntFd, 501);
+            return;
+        }
+        respLen = sprintf(response,
+            "HTTP/1.1 400 Bad Request\r\n"
+            "Content-Type: application/soap+xml; charset=utf-8\r\n"
+            "Connection: close\r\n\r\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+            "xmlns:ter=\"http://www.onvif.org/ver10/error\"><s:Body><s:Fault>"
+            "<s:Code><s:Value>s:Receiver</s:Value>"
+            "<s:Subcode><s:Value>ter:ActionNotSupported</s:Value></s:Subcode></s:Code>"
+            "<s:Reason><s:Text xml:lang=\"en\">Optional action not implemented</s:Text></s:Reason>"
+            "</s:Fault></s:Body></s:Envelope>");
+        send_onvif(req->clntFd, response, respLen);
         return;
     }
 
@@ -1330,6 +1407,65 @@ void respond_request(http_request_t *req) {
         send_and_close(req->clntFd, response, respLen);
         return;
     }
+    if (EQUALS(req->uri, "/api/ptz")) {
+        /* move=left|right|up|down|leftup|rightup|leftdown|rightdown|stop
+           [&speed=0.1..1], goto=x,y (half steps), home */
+        float speed = 0.5f;
+        int ret = 0;
+        char *move = NULL, *go = NULL;
+        bool home = false;
+        if (!ptz_available()) {
+            send_http_error(req->clntFd, 503);
+            return;
+        }
+        while (req->query) {
+            char *value = split(&req->query, "&");
+            if (!value || !*value) continue;
+            unescape_uri(value);
+            char *key = split(&value, "=");
+            if (!key || !*key) continue;
+            if (EQUALS(key, "home")) home = true;
+            if (!value || !*value) continue;
+            if (EQUALS(key, "move")) move = value;
+            else if (EQUALS(key, "goto")) go = value;
+            else if (EQUALS(key, "speed")) {
+                float v = strtof(value, NULL);
+                if (v > 0 && v <= 1) speed = v;
+            }
+        }
+        if (move) {
+            float px = 0, ty = 0;
+            if (CONTAINS(move, "left")) px = -speed;
+            if (CONTAINS(move, "right")) px = speed;
+            if (CONTAINS(move, "up")) ty = speed;
+            if (CONTAINS(move, "down")) ty = -speed;
+            ret = ptz_move(px, ty);
+        } else if (go) {
+            int gx, gy;
+            if (sscanf(go, "%d,%d", &gx, &gy) == 2) ret = ptz_goto(gx, gy);
+        } else if (home) {
+            ptz_state h;
+            if (!ptz_status(&h)) ret = ptz_goto(h.max_x / 2, h.max_y / 2);
+        }
+        ptz_state st = {0};
+        ptz_status(&st);
+        respLen = sprintf(response,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json;charset=UTF-8\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "{\"ok\":%s,\"moving\":%s,\"x\":%d,\"y\":%d,\"max_x\":%d,\"max_y\":%d}",
+            ret ? "false" : "true", st.action != 0xffff ? "true" : "false",
+            st.x, st.y, st.max_x, st.max_y);
+        send_and_close(req->clntFd, response, respLen);
+        return;
+    }
+
+    if (EQUALS(req->uri, "/ptz") || EQUALS(req->uri, "/ptz.html")) {
+        send_html(req->clntFd, ptzhtml);
+        return;
+    }
+
     if (EQUALS(req->uri, "/api/night")) {
         if (req->query) {
             char *remain;
