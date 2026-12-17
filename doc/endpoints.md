@@ -99,6 +99,7 @@ Configures JPEG capture parameters.
 
 | Method | Parameters | Description             |
 |--------|------------|-------------------------|
+| GET    | `enable`   | Enable/disable `/image.jpg` |
 | GET    | `width`    | Image width (px)        |
 | GET    | `height`   | Image height (px)       |
 | GET    | `qfactor`  | Quality factor (1-100%) |
