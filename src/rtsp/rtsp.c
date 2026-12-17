@@ -451,7 +451,10 @@ static int __message_proc_sock(struct list_t *e, void *p)
              } else if (SCMP(__STR_CSEQ, buf)) {
                 ASSERT(tok = strtok_r(buf, ": ", &last), goto error);
                 ASSERT(tok = strtok_r(NULL, ": ", &last), goto error);
-                ASSERT((con->cseq = atoi(tok)) > 0, goto error);
+                /* old LIVE555 clients (Xiongmai NVRs) start at CSeq 0 */
+                char *cseqEnd;
+                con->cseq = strtol(tok, &cseqEnd, 10);
+                ASSERT(cseqEnd != tok && con->cseq >= 0, goto error);
                 con->parser_state = __PARSER_S_CSEQ;
             } else if (SCMP(__STR_RANGE, buf)) {
                 con->parser_state = __PARSER_S_RANGE;
