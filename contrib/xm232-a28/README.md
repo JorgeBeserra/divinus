@@ -200,7 +200,10 @@ Para ligar senha no RTSP/ONVIF, edite `/etc/divinus.yaml` (`enable_auth: true`,
 ## 7. Motor da PTZ
 
 O S95ptz carrega o `kmotor.ko` do fabricante no boot
-(`IIC_SCL=10 IIC_SDA=35 IIC_EN=90 pin_antitone1=2 auto_test=0`). O Divinus
+(`IIC_SCL=10 IIC_SDA=35 IIC_EN=90 pin_antitone1=3 auto_test=0`).
+`pin_antitone1` inverte o sentido dos motores: com `2` só um eixo é invertido e
+o giro para os lados fica trocado (esquerda vai para a direita); `3` acerta o pan
+sem mudar o tilt. O Divinus
 controla o motor por:
 
 - ONVIF (setas do DVR/VMS);
