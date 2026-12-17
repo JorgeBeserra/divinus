@@ -1,0 +1,13 @@
+diff --git a/br-ext-chip-xiongmai/board/xm530/xm232.generic.config b/br-ext-chip-xiongmai/board/xm530/xm232.generic.config
+index 5e4d8e5..74c7ffb 100644
+--- a/br-ext-chip-xiongmai/board/xm530/xm232.generic.config
++++ b/br-ext-chip-xiongmai/board/xm530/xm232.generic.config
+@@ -277,6 +277,8 @@ CONFIG_MACH_XM530=y
+ CONFIG_XM530_MACHINE_NAME="xm232"
+ CONFIG_XM530_V200=y
+ # CONFIG_XM530_SP804_LATCH is not set
++# CONFIG_XM530_SP805_WDT is not set
++# CONFIG_XM530_PL330 is not set
+ CONFIG_DEFAULT_BUSCLK=50000000
+ CONFIG_ARM_TIMER_SP804=y
+ 

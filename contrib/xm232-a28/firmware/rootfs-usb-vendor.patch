@@ -1,0 +1,45 @@
+--- orig/r/etc/wireless/usb	2026-12-13 18:38:50.000000000 +0000
++++ rfs/etc/wireless/usb	2026-12-14 18:47:52.069150887 +0000
+@@ -341,9 +341,16 @@
+   exit 0
+ fi
+ 
++# $3 = vendor-usb: the vendor's dwc2.ko and xm_usb0.ko for the USB host
++# (the XM232: with open_dwc2 nothing enumerates on a real X6S-WEQ-H)
+ xm_v200_wifi() {
+-	modprobe open_dwc2 2>/dev/null || modprobe dwc2
+-	modprobe open_xm_usb0 2>/dev/null || modprobe xm_usb0
++	if [ "$3" = "vendor-usb" ]; then
++		modprobe dwc2
++		modprobe xm_usb0
++	else
++		modprobe open_dwc2 2>/dev/null || modprobe dwc2
++		modprobe open_xm_usb0 2>/dev/null || modprobe xm_usb0
++	fi
+ 	if [ "$1" -gt 0 ]; then
+ 		pad=$(printf 0x%x $((0x10020000 + $1 * 4)))
+ 		devmem "$pad" 32 0xc00
+@@ -381,7 +388,7 @@
+ fi
+ 
+ if [ "$1" = "atbm606x-xm232-x6s-weq-h" ]; then
+-	xm_v200_wifi 11 atbm606x_wifi_usb
++	xm_v200_wifi 11 atbm606x_wifi_usb vendor-usb
+ 	exit $?
+ fi
+ 
+--- orig/r/usr/bin/load_xiongmai	2026-12-13 18:38:49.000000000 +0000
++++ rfs/usr/bin/load_xiongmai	2026-12-14 18:47:52.069296883 +0000
+@@ -81,8 +81,10 @@
+ 	load open_dma dma
+ 	load open_XmVtaMte XmVtaMte vta_irq_num=59
+ 	modprobe xm_v200_sd detect=1 pdn="$SDIO_PDN"
+-	modprobe open_dwc2 2>/dev/null || modprobe dwc2
+-	modprobe open_xm_usb0 2>/dev/null || modprobe xm_usb0
++	# The vendor's USB host: with open_dwc2 nothing enumerates on a real
++	# X6S-WEQ-H, and open_xm_usb0 resets the PHY under a running host
++	modprobe dwc2
++	modprobe xm_usb0
+ }
+ 
+ remove_ko() {

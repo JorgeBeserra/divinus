@@ -1,0 +1,75 @@
+diff --git a/arch/arm/mach-xm530/Kconfig b/arch/arm/mach-xm530/Kconfig
+index 9982bb77..f21f98bd 100644
+--- a/arch/arm/mach-xm530/Kconfig
++++ b/arch/arm/mach-xm530/Kconfig
+@@ -36,6 +36,27 @@ config XM530_SP804_LATCH
+ 	  kernel reads the clocksource that way, never TimerValue
+ 	  directly. XM530, XM533 and XM535 read TimerValue.
+ 
++config XM530_SP805_WDT
++	bool "Register the SP805 watchdog at WDT_BASE"
++	default y
++	help
++	  Registers the ARM SP805 at WDT_BASE (0x20060000) for the
++	  sp805_wdt driver. On the XM232 a read of that block (the AMBA
++	  bus's PrimeCell ID at +0xfe0) takes an external abort on a real
++	  X6S-WEQ-H board, which kills init before the console comes up:
++	  leave it off there.
++
++config XM530_PL330
++	bool "Register the PL330 DMA controller at DMAC_BASE"
++	default y
++	help
++	  Registers the PL330 at DMAC_BASE (0x20020000) for the kernel's
++	  pl330 dmaengine driver. On the XM232 the probe's read of the
++	  controller's peripheral ID (+0xfe0) takes an external abort on a
++	  real X6S-WEQ-H board, and its vendor kernel registers no PL330
++	  (its dma.ko, or open_dma.ko, drives the controller alone): leave
++	  it off there.
++
+ config XM530_V200
+ 	bool "V200-series clocks (XM530V200, XM533, XM535, XM232, the DVRs)"
+ 	default n
+diff --git a/arch/arm/mach-xm530/core.c b/arch/arm/mach-xm530/core.c
+index 94a65dc7..ab610334 100644
+--- a/arch/arm/mach-xm530/core.c
++++ b/arch/arm/mach-xm530/core.c
+@@ -134,6 +134,7 @@ XM_AMBA_DEVICE(uart2, "uart:2",  UART2,    NULL);
+  * zero, which is "none" to this kernel's AMBA bus -- NO_IRQ trips its
+  * WARN_ON in amba_device_add().
+  */
++#ifdef CONFIG_XM530_SP805_WDT
+ static struct amba_device xm_ambadevice_wdt = {
+ 	.dev		= {
+ 		.init_name	= "sp805-wdt",
+@@ -144,6 +145,7 @@ static struct amba_device xm_ambadevice_wdt = {
+ 		.flags	= IORESOURCE_MEM,
+ 	},
+ };
++#endif
+ 
+ static struct amba_device *amba_devs[] __initdata = {
+ 	&XM_AMBADEV_NAME(uart0),
+@@ -151,7 +153,9 @@ static struct amba_device *amba_devs[] __initdata = {
+ #ifdef CONFIG_XM8520V200
+ 	&XM_AMBADEV_NAME(uart2),
+ #endif
++#ifdef CONFIG_XM530_SP805_WDT
+ 	&xm_ambadevice_wdt,
++#endif
+ };
+ 
+ /*
+diff --git a/arch/arm/mach-xm530/dma.c b/arch/arm/mach-xm530/dma.c
+index 710034c6..e26bbf0f 100644
+--- a/arch/arm/mach-xm530/dma.c
++++ b/arch/arm/mach-xm530/dma.c
+@@ -52,7 +52,7 @@ static int __init xm530_dmac_init(void)
+ 	 * their xm_dma.ko (and open_dma.ko) drive the controller alone, on
+ 	 * IRQ 50, not DMAC_IRQ.
+ 	 */
+-	if (IS_ENABLED(CONFIG_XM8520V200))
++	if (IS_ENABLED(CONFIG_XM8520V200) || !IS_ENABLED(CONFIG_XM530_PL330))
+ 		return 0;
+ 
+ 	dma_cap_set(DMA_SLAVE, xm530_dma_platdata.cap_mask);
