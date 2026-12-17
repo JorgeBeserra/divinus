@@ -345,6 +345,9 @@ void request_idr(void) {
         case HAL_PLATFORM_V2:  v2_video_request_idr(index); break;
         case HAL_PLATFORM_V3:  v3_video_request_idr(index); break;
         case HAL_PLATFORM_V4:  v4_video_request_idr(index); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_video_request_idr(index); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_video_request_idr(index); break;
         case HAL_PLATFORM_F2:  f2_video_request_idr(index); break;
@@ -372,6 +375,9 @@ void set_grayscale(bool active) {
         case HAL_PLATFORM_V2:  v2_channel_grayscale(active); break;
         case HAL_PLATFORM_V3:  v3_channel_grayscale(active); break;
         case HAL_PLATFORM_V4:  v4_channel_grayscale(active); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_channel_grayscale(active); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_channel_grayscale(active); break;
         case HAL_PLATFORM_F2:  f2_channel_grayscale(active); break;
@@ -417,6 +423,9 @@ int create_channel(char index, short width, short height, char framerate, char j
             app_config.mirror, app_config.flip, framerate);
         case HAL_PLATFORM_V4:  return v4_channel_create(index, app_config.mirror,
             app_config.flip, framerate);
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  return EXIT_SUCCESS;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  return f1_channel_create(index, width, height, framerate, jpeg);
         case HAL_PLATFORM_F2:  return f2_channel_create(index, width, height, framerate, jpeg);
@@ -445,6 +454,9 @@ int bind_channel(char index, char framerate, char jpeg) {
         case HAL_PLATFORM_V2:  return v2_channel_bind(index);
         case HAL_PLATFORM_V3:  return v3_channel_bind(index);
         case HAL_PLATFORM_V4:  return v4_channel_bind(index);
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  return xm_channel_bind(index);
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  return f1_channel_bind(index);
         case HAL_PLATFORM_F2:  return f2_channel_bind(index);
@@ -471,6 +483,9 @@ int unbind_channel(char index, char jpeg) {
         case HAL_PLATFORM_V2:  return v2_channel_unbind(index);
         case HAL_PLATFORM_V3:  return v3_channel_unbind(index);
         case HAL_PLATFORM_V4:  return v4_channel_unbind(index);
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  return xm_channel_unbind(index);
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  return f1_channel_unbind(index);
         case HAL_PLATFORM_F2:  return f2_channel_unbind(index);
@@ -497,6 +512,9 @@ int media_video_disable(char index, char jpeg) {
         case HAL_PLATFORM_V2:  return v2_video_destroy(index);
         case HAL_PLATFORM_V3:  return v3_video_destroy(index);
         case HAL_PLATFORM_V4:  return v4_video_destroy(index);
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  return xm_video_destroy(index);
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  return f1_video_destroy(index);
         case HAL_PLATFORM_F2:  return f2_video_destroy(index);
@@ -520,6 +538,10 @@ void media_audio_disable(void) {
     ringbuf_destroy(&audRing);
     shine_close(mp3Enc);
 
+    pthread_mutex_lock(&mp4Mtx);
+    mp4_set_audio(HAL_AUDCODEC_UNSPEC, 0, 0, 0);
+    pthread_mutex_unlock(&mp4Mtx);
+
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
         case HAL_PLATFORM_I6:  i6_audio_deinit(); break;
@@ -533,6 +555,9 @@ void media_audio_disable(void) {
         case HAL_PLATFORM_V2:  v2_audio_deinit(); break;
         case HAL_PLATFORM_V3:  v3_audio_deinit(); break;
         case HAL_PLATFORM_V4:  v4_audio_deinit(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_audio_deinit(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_audio_deinit(); break;
         case HAL_PLATFORM_F2:  f2_audio_deinit(); break;
@@ -566,6 +591,9 @@ int media_audio_enable(void) {
         case HAL_PLATFORM_V2:  ret = v2_audio_init(app_config.audio_srate); break;
         case HAL_PLATFORM_V3:  ret = v3_audio_init(app_config.audio_srate); break;
         case HAL_PLATFORM_V4:  ret = v4_audio_init(app_config.audio_srate); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  ret = xm_audio_init(app_config.audio_srate); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  ret = f1_audio_init(app_config.audio_srate); break;
         case HAL_PLATFORM_F2:  ret = f2_audio_init(app_config.audio_srate); break;
@@ -579,6 +607,26 @@ int media_audio_enable(void) {
     if (ret)
         HAL_ERROR("media", "Audio initialization failed with %#x!\n%s\n",
             ret, errstr(ret));
+
+    if (shine_check_config(app_config.audio_srate, app_config.audio_bitrate) < 0) {
+        /* MPEG-2 and 2.5 (24 kHz and under) stop at 160 kbps and shine's
+           tables lower still, so a bitrate meant for 48 kHz has no frame
+           at 8 kHz: take the nearest one below that the rate has */
+        static const unsigned short rates[] = { 320, 256, 224, 192, 160, 128,
+            112, 96, 80, 64, 56, 48, 40, 32, 24, 16, 8 };
+        unsigned int fallback = 0;
+        for (int i = 0; i < sizeof(rates) / sizeof(*rates); i++) {
+            if (shine_check_config(app_config.audio_srate, rates[i]) < 0)
+                continue;
+            fallback = rates[i];
+            if (rates[i] <= app_config.audio_bitrate) break;
+        }
+        if (fallback) {
+            HAL_WARNING("media", "MP3 has no %u kbps at %u Hz, using %u kbps\n",
+                app_config.audio_bitrate, app_config.audio_srate, fallback);
+            app_config.audio_bitrate = fallback;
+        }
+    }
 
     if (shine_check_config(app_config.audio_srate, app_config.audio_bitrate) < 0)
         HAL_ERROR("media", "MP3 samplerate/bitrate configuration is unsupported!\n");
@@ -594,6 +642,13 @@ int media_audio_enable(void) {
             HAL_ERROR("media", "MP3 encoder initialization failed!\n");
 
         pcmSamp = shine_samples_per_pass(mp3Enc);
+
+        /* the MP4 muxer's moov gets the audio track now, not only when
+           the video encoder is next created */
+        pthread_mutex_lock(&mp4Mtx);
+        mp4_set_audio(HAL_AUDCODEC_MP3, app_config.audio_bitrate, 1,
+            app_config.audio_srate);
+        pthread_mutex_unlock(&mp4Mtx);
     }
 
     /* Set before the threads start: both loop on audioOn and leave at once
@@ -702,6 +757,9 @@ int media_mjpeg_enable(void) {
             case HAL_PLATFORM_V2:  ret = v2_video_create(index, &config); break;
             case HAL_PLATFORM_V3:  ret = v3_video_create(index, &config); break;
             case HAL_PLATFORM_V4:  ret = v4_video_create(index, &config); break;
+#if defined(HAL_XM)
+            case HAL_PLATFORM_XM:  ret = xm_video_create(index, &config); break;
+#endif
             #if __ARM_ARCH == 6
             case HAL_PLATFORM_F1:  ret = f1_video_create(index, &config); break;
             case HAL_PLATFORM_F2:  ret = f2_video_create(index, &config); break;
@@ -795,6 +853,9 @@ int media_mp4_enable(void) {
             case HAL_PLATFORM_V2:  ret = v2_video_create(index, &config); break;
             case HAL_PLATFORM_V3:  ret = v3_video_create(index, &config); break;
             case HAL_PLATFORM_V4:  ret = v4_video_create(index, &config); break;
+#if defined(HAL_XM)
+            case HAL_PLATFORM_XM:  ret = xm_video_create(index, &config); break;
+#endif
             #if __ARM_ARCH == 6
             case HAL_PLATFORM_F1:  ret = f1_video_create(index, &config); break;
             case HAL_PLATFORM_F2:  ret = f2_video_create(index, &config); break;
@@ -849,6 +910,9 @@ int sdk_start(void) {
         case HAL_PLATFORM_V2:  ret = v2_hal_init(); break;
         case HAL_PLATFORM_V3:  ret = v3_hal_init(); break;
         case HAL_PLATFORM_V4:  ret = v4_hal_init(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  ret = xm_hal_init(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  ret = f1_hal_init(); break;
         case HAL_PLATFORM_F2:  ret = f2_hal_init(); break;
@@ -906,6 +970,12 @@ int sdk_start(void) {
             v4_aud_cb = save_audio_stream;
             v4_vid_cb = save_video_stream;
             break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:
+            xm_aud_cb = save_audio_stream;
+            xm_vid_cb = save_video_stream;
+            break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:
             f1_aud_cb = save_audio_stream;
@@ -943,6 +1013,9 @@ int sdk_start(void) {
         case HAL_PLATFORM_V2:  ret = v2_system_init(app_config.sensor_config); break;
         case HAL_PLATFORM_V3:  ret = v3_system_init(app_config.sensor_config); break;
         case HAL_PLATFORM_V4:  ret = v4_system_init(app_config.sensor_config); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  ret = xm_system_init(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  ret = f1_system_init(); break;
         case HAL_PLATFORM_F2:  ret = f2_system_init(); break;
@@ -987,6 +1060,14 @@ int sdk_start(void) {
         case HAL_PLATFORM_V2:  ret = v2_pipeline_create(); break;
         case HAL_PLATFORM_V3:  ret = v3_pipeline_create(); break;
         case HAL_PLATFORM_V4:  ret = v4_pipeline_create(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  ret = xm_pipeline_create(app_config.sensor_config,
+            app_config.mp4_enable ? app_config.mp4_width : app_config.mjpeg_width,
+            app_config.mp4_enable ? app_config.mp4_height : app_config.mjpeg_height,
+            app_config.mjpeg_enable ? app_config.mjpeg_width : 0,
+            app_config.mjpeg_enable ? app_config.mjpeg_height : 0,
+            framerate, app_config.mirror, app_config.flip); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  ret = f1_pipeline_create(width, height,
             app_config.mirror, app_config.flip, framerate, app_config.antiflicker); break;
@@ -1094,6 +1175,9 @@ int sdk_stop(void) {
         case HAL_PLATFORM_V2:  v2_video_destroy_all(); break;
         case HAL_PLATFORM_V3:  v3_video_destroy_all(); break;
         case HAL_PLATFORM_V4:  v4_video_destroy_all(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_video_destroy_all(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_video_destroy_all(); break;
         case HAL_PLATFORM_F2:  f2_video_destroy_all(); break;
@@ -1118,6 +1202,9 @@ int sdk_stop(void) {
         case HAL_PLATFORM_V2:  v2_pipeline_destroy(); break;
         case HAL_PLATFORM_V3:  v3_pipeline_destroy(); break;
         case HAL_PLATFORM_V4:  v4_pipeline_destroy(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_pipeline_destroy(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_pipeline_destroy(); break;
         case HAL_PLATFORM_F2:  f2_pipeline_destroy(); break;
@@ -1149,6 +1236,9 @@ int sdk_stop(void) {
         case HAL_PLATFORM_V2:  v2_system_deinit(); break;
         case HAL_PLATFORM_V3:  v3_system_deinit(); break;
         case HAL_PLATFORM_V4:  v4_system_deinit(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_system_deinit(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_system_deinit(); break;
         case HAL_PLATFORM_F2:  f2_system_deinit(); break;
@@ -1183,6 +1273,9 @@ int sdk_stop(void) {
         case HAL_PLATFORM_V2:  v2_hal_deinit(); break;
         case HAL_PLATFORM_V3:  v3_hal_deinit(); break;
         case HAL_PLATFORM_V4:  v4_hal_deinit(); break;
+#if defined(HAL_XM)
+        case HAL_PLATFORM_XM:  xm_hal_deinit(); break;
+#endif
         #if __ARM_ARCH == 6
         case HAL_PLATFORM_F1:  f1_hal_deinit(); break;
         case HAL_PLATFORM_F2:  f2_hal_deinit(); break;

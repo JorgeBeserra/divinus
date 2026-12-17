@@ -99,6 +99,7 @@ Configures JPEG capture parameters.
 
 | Method | Parameters | Description             |
 |--------|------------|-------------------------|
+| GET    | `enable`   | Enable/disable `/image.jpg` |
 | GET    | `width`    | Image width (px)        |
 | GET    | `height`   | Image height (px)       |
 | GET    | `qfactor`  | Quality factor (1-100%) |
@@ -223,6 +224,35 @@ Configures the night mode parameters.
   "irsense_pin": 21,
   "adc_device": "/dev/adc",
   "adc_threshold": 800
+}
+```
+
+### Pan/Tilt
+
+#### `/api/ptz`
+
+Moves the pan/tilt motors of `/dev/motor` (the step motor driver that
+Xiongmai cameras ship, `kmotor.ko`, or OpenIPC's `open_motor.ko`). Answers
+503 when there is no such device. Without parameters, only reads the
+position. The same motors are offered over ONVIF (`ptz_service`), and
+`/ptz` serves a small page with arrows.
+
+| Method | Parameters | Description                                                                  |
+|--------|------------|------------------------------------------------------------------------------|
+| GET    | `move`     | `left`, `right`, `up`, `down`, `leftup`, `rightup`, `leftdown`, `rightdown` or `stop` |
+| GET    | `speed`    | Speed of a move, 0.1 to 1 (default: 0.5)                                     |
+| GET    | `goto`     | `x,y`: absolute position in half steps, clamped to the travel                |
+| GET    | `home`     | Goes to the middle of the travel                                             |
+
+**Response**
+```json
+{
+  "ok": true,
+  "moving": false,
+  "x": 1200,
+  "y": 300,
+  "max_x": 2400,
+  "max_y": 600
 }
 ```
 

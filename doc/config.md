@@ -47,6 +47,9 @@ This document describes the fields that can be found within a configuration file
 - **enable_auth**: Boolean to turn on ONVIF authentication (default: `false`).
 - **auth_user**: Username for ONVIF authentication (default: `admin`).
 - **auth_pass**: Password for ONVIF authentication (default: `12345`).
+- **set_time**: Boolean to let clients set the clock through SetSystemDateAndTime; leave it off when the system keeps its own time over NTP (default: `false`).
+- **timezone**: POSIX TZ reported by GetSystemDateAndTime, such as `BRT3` (default: the `TZ` environment variable, else `UTC0`).
+- **xm_stream_uri**: Boolean to hand out stream URIs in the Xiongmai form (`/user=admin_password=_channel=0_stream=0&onvif=0.sdp?real_stream`), which Xiongmai NVRs and VMSs need before they open a stream; the RTSP server ignores the path (default: `false`).
 
 ## RTSP section
 

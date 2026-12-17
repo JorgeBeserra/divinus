@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
-  <SOAP-ENV:Header>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl">
+  <s:Header>
     <wsa:MessageID>%s</wsa:MessageID>
     <wsa:RelatesTo>%s</wsa:RelatesTo>
     <wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>
     <wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</wsa:Action>
-  </SOAP-ENV:Header>
-  <SOAP-ENV:Body>
+  </s:Header>
+  <s:Body>
     <d:ProbeMatches>
       <d:ProbeMatch>
         <wsa:EndpointReference>
@@ -18,5 +18,5 @@
         <d:MetadataVersion>1</d:MetadataVersion>
       </d:ProbeMatch>
     </d:ProbeMatches>
-  </SOAP-ENV:Body>
-</SOAP-ENV:Envelope>
+  </s:Body>
+</s:Envelope>

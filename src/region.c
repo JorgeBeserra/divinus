@@ -439,6 +439,12 @@ found_font:;
                             v4_region_create(id, rect, osds[id].opal);
                             v4_region_setbitmap(id, &bitmap);
                             break;
+#if defined(HAL_XM)
+                        case HAL_PLATFORM_XM:
+                            xm_region_create(id, rect, osds[id].opal);
+                            xm_region_setbitmap(id, &bitmap);
+                            break;
+#endif
                         case HAL_PLATFORM_AK:
                             ak_region_create(id, rect, osds[id].opal);
                             ak_region_setbitmap(id, &bitmap);
@@ -525,6 +531,12 @@ found_font:;
                                 v4_region_create(id, rect, osds[id].opal);
                                 v4_region_setbitmap(id, &bitmap);
                                 break;
+#if defined(HAL_XM)
+                            case HAL_PLATFORM_XM:
+                                xm_region_create(id, rect, osds[id].opal);
+                                xm_region_setbitmap(id, &bitmap);
+                                break;
+#endif
                             case HAL_PLATFORM_AK:
                                 ak_region_create(id, rect, osds[id].opal);
                                 ak_region_setbitmap(id, &bitmap);
@@ -567,6 +579,9 @@ found_font:;
                         case HAL_PLATFORM_V2:  v2_region_destroy(id); break;
                         case HAL_PLATFORM_V3:  v3_region_destroy(id); break;
                         case HAL_PLATFORM_V4:  v4_region_destroy(id); break;
+#if defined(HAL_XM)
+                        case HAL_PLATFORM_XM:  xm_region_destroy(id); break;
+#endif
                         case HAL_PLATFORM_AK:  ak_region_destroy(id); break;
                         #if __ARM_ARCH == 6
                         case HAL_PLATFORM_F1:  f1_region_destroy(&osds[id].hand); break;

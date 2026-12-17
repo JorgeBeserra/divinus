@@ -54,6 +54,9 @@ struct AppConfig {
     bool onvif_enable_auth;
     char onvif_auth_user[32];
     char onvif_auth_pass[32];
+    bool onvif_set_time;
+    bool onvif_xm_stream_uri;
+    char onvif_timezone[64];
 
     // [rtsp]
     bool rtsp_enable;
