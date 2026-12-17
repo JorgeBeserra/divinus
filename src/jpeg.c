@@ -149,7 +149,7 @@ int jpeg_get(short width, short height, char quality, char grayscale,
         case HAL_PLATFORM_AK:  ret = ak_video_snapshot_grab(jpeg_index, jpeg); break;
         case HAL_PLATFORM_GM:  ret = gm_video_snapshot_grab(width, height, quality, jpeg); break;
 #if defined(HAL_XM)
-        case HAL_PLATFORM_XM:  ret = xm_video_snapshot_grab(quality, jpeg); break;
+        case HAL_PLATFORM_XM:  ret = xm_video_snapshot_grab(width, height, quality, jpeg); break;
 #endif
         case HAL_PLATFORM_V1:  ret = v1_video_snapshot_grab(jpeg_index, jpeg); break;
         case HAL_PLATFORM_V2:  ret = v2_video_snapshot_grab(jpeg_index, jpeg); break;

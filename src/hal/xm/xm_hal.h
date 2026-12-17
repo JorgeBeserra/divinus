@@ -54,7 +54,8 @@ int xm_video_create(char index, hal_vidconfig *config);
 int xm_video_destroy(char index);
 int xm_video_destroy_all(void);
 void xm_video_request_idr(char index);
-int xm_video_snapshot_grab(char quality, hal_jpegdata *jpeg);
+int xm_video_snapshot_grab(short width, short height, char quality,
+    hal_jpegdata *jpeg);
 void *xm_video_thread(void);
 
 void xm_system_deinit(void);

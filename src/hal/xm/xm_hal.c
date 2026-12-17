@@ -4,6 +4,8 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 
 hal_chnstate xm_state[XM_VENC_CHN_NUM] = {0};
@@ -39,6 +41,28 @@ static unsigned char *_xm_snap_buf = NULL;
 static int _xm_snap_len = -1;
 
 static int _xm_aud_rate = 8000;
+
+/* The XM232's JPEG is encoded in software (libxmv200's hardware JPEG gives
+ * a broken scan there). That takes far longer than a picture period, so it
+ * runs on a thread of its own: the video thread only copies the picture
+ * out of its buffer. */
+static char _xm_swjpeg = 0;
+static char _xm_jpg_run = 0;
+static pthread_t _xm_jpg_tid;
+static pthread_cond_t _xm_jpg_cond = PTHREAD_COND_INITIALIZER;
+static struct {
+    char busy, snap, mjpeg; /* mjpeg: the MJPEG channel, or -1 */
+    unsigned char *pic;
+    unsigned int cap, width, height, stride;
+    int quality;
+    unsigned long long ts;
+} _xm_job;
+static unsigned char *_xm_jpg_buf = NULL;
+static unsigned char *_xm_snap_out = NULL;
+
+static int xm_jpeg_stream(short width, short height);
+static void xm_send_jpeg(char index, unsigned char *buf, unsigned int len,
+    unsigned long long ts);
 
 #define XM_RGN_NUM 16
 typedef struct {
@@ -198,6 +222,112 @@ static int xm_layout_load(char *layout, struct xmv200_layout *l, char *fromFile)
     return EXIT_SUCCESS;
 }
 
+static void *xm_jpeg_thread(void *arg)
+{
+    (void)arg;
+    /* behind the video thread, which must not miss a picture */
+    setpriority(PRIO_PROCESS, syscall(SYS_gettid), 10);
+
+    pthread_mutex_lock(&_xm_mtx);
+    while (_xm_jpg_run) {
+        if (!_xm_job.busy) {
+            pthread_cond_wait(&_xm_jpg_cond, &_xm_mtx);
+            continue;
+        }
+        char snap = _xm_job.snap, mjpeg = _xm_job.mjpeg;
+        int quality = _xm_job.quality, sq = _xm_snap_quality;
+        unsigned int w = _xm_job.width, h = _xm_job.height,
+            stride = _xm_job.stride;
+        unsigned char *pic = _xm_job.pic, *out = NULL;
+        unsigned long long ts = _xm_job.ts;
+        int mlen = -1, slen = -1;
+        pthread_mutex_unlock(&_xm_mtx);
+
+        if (mjpeg >= 0 && (_xm_jpg_buf ||
+            (_xm_jpg_buf = malloc(XM_SNAP_BUF))))
+            mlen = xmv200_jpeg_nv12(pic, w, h, stride, quality,
+                _xm_jpg_buf, XM_SNAP_BUF);
+        if (snap) {
+            unsigned int cap = w * h + 65536;
+            if ((out = malloc(cap)))
+                slen = xmv200_jpeg_nv12(pic, w, h, stride, sq, out, cap);
+            if (slen <= 0) {
+                free(out);
+                out = NULL;
+            }
+        }
+
+        pthread_mutex_lock(&_xm_mtx);
+        if (mlen > 0 && xm_state[(int)mjpeg].enable &&
+            _xm_chn[(int)mjpeg].bound && xm_vid_cb)
+            xm_send_jpeg(mjpeg, _xm_jpg_buf, mlen, ts);
+        if (snap) {
+            free(_xm_snap_out);
+            _xm_snap_out = out;
+            _xm_snap_len = slen;
+            _xm_snap_req = 0;
+            pthread_cond_broadcast(&_xm_snap_cond);
+        }
+        /* a full-size picture is not kept between snapshots */
+        if (_xm_job.cap > XM_SNAP_BUF) {
+            free(_xm_job.pic);
+            _xm_job.pic = NULL;
+            _xm_job.cap = 0;
+        }
+        _xm_job.busy = 0;
+    }
+    pthread_mutex_unlock(&_xm_mtx);
+    return NULL;
+}
+
+/* Called by the video thread with _xm_mtx held: hands the picture to the
+ * JPEG thread if a snapshot or an MJPEG channel wants it */
+static void xm_jpeg_offer(struct xmv200_frame *f, unsigned long long ts)
+{
+    char snap = _xm_snap_req && (int)f->chn == _xm_snap_stream, mjpeg = -1;
+
+    if (_xm_job.busy)
+        return;
+    for (char i = 0; i < XM_VENC_CHN_NUM; i++) {
+        xm_chn *c = &_xm_chn[i];
+        if (!xm_state[i].enable || c->venc || !c->jpeg || !c->bound ||
+            c->stream != (int)f->chn)
+            continue;
+        if (++c->count < c->skip)
+            continue;
+        c->count = 0;
+        mjpeg = i;
+        break;
+    }
+    if (!snap && mjpeg < 0)
+        return;
+
+    unsigned int need = f->stride * f->height +
+        f->stride * ((f->height + 1) / 2);
+    if (need > _xm_job.cap) {
+        free(_xm_job.pic);
+        _xm_job.cap = (_xm_job.pic = malloc(need)) ? need : 0;
+    }
+    if (!_xm_job.pic || xmv200_frame_copy(f, _xm_job.pic, _xm_job.cap) < 0) {
+        HAL_WARNING("xm_venc", "Copying a picture for JPEG failed!\n");
+        if (snap) {
+            _xm_snap_len = -1;
+            _xm_snap_req = 0;
+            pthread_cond_broadcast(&_xm_snap_cond);
+        }
+        return;
+    }
+    _xm_job.snap = snap;
+    _xm_job.mjpeg = mjpeg;
+    _xm_job.quality = mjpeg >= 0 ? _xm_chn[(int)mjpeg].quality : 0;
+    _xm_job.width = f->width;
+    _xm_job.height = f->height;
+    _xm_job.stride = f->stride;
+    _xm_job.ts = ts;
+    _xm_job.busy = 1;
+    pthread_cond_signal(&_xm_jpg_cond);
+}
+
 int xm_pipeline_create(char *layout, short width, short height,
     short subWidth, short subHeight, char framerate, char mirror, char flip)
 {
@@ -253,12 +383,40 @@ int xm_pipeline_create(char *layout, short width, short height,
         HAL_WARNING("xm_hal", "Creating the snapshot encoder failed!\n");
     }
 
+    {
+        const char *name = xmv200_chip_name();
+        _xm_swjpeg = name && !strcmp(name, "xm232") &&
+            !getenv("XMV200_JPEG_HW");
+    }
+    if (_xm_swjpeg) {
+        memset(&_xm_job, 0, sizeof(_xm_job));
+        _xm_jpg_run = 1;
+        if (pthread_create(&_xm_jpg_tid, NULL, xm_jpeg_thread, NULL)) {
+            _xm_jpg_run = 0;
+            HAL_WARNING("xm_hal", "Starting the JPEG thread failed!\n");
+        }
+    }
+
     return EXIT_SUCCESS;
 }
 
 void xm_pipeline_destroy(void)
 {
+    if (_xm_jpg_run) {
+        pthread_mutex_lock(&_xm_mtx);
+        _xm_jpg_run = 0;
+        pthread_cond_broadcast(&_xm_jpg_cond);
+        pthread_mutex_unlock(&_xm_mtx);
+        pthread_join(_xm_jpg_tid, NULL);
+    }
+
     pthread_mutex_lock(&_xm_mtx);
+    free(_xm_job.pic);
+    memset(&_xm_job, 0, sizeof(_xm_job));
+    free(_xm_jpg_buf);
+    _xm_jpg_buf = NULL;
+    free(_xm_snap_out);
+    _xm_snap_out = NULL;
     for (char i = 0; i < XM_RGN_NUM; i++)
         if (_xm_rgn[i].made) {
             for (int s = 0; s < _xm_info.n_streams; s++)
@@ -392,7 +550,7 @@ int xm_video_create(char index, hal_vidconfig *config)
             break;
         }
         case HAL_VIDCODEC_MJPG: {
-            c->stream = _xm_snap_stream;
+            c->stream = xm_jpeg_stream(config->width, config->height);
             ret = xmv200_jpeg_create(&c->jpeg,
                 _xm_info.stream[c->stream].width,
                 _xm_info.stream[c->stream].height);
@@ -457,15 +615,45 @@ void xm_video_request_idr(char index)
         _xm_idr_req[(int)index] = 1;
 }
 
+/* The smallest stream at least width x height, else the largest: JPEG
+ * pictures are taken as they are, not scaled */
+static int xm_jpeg_stream(short width, short height)
+{
+    int s = -1;
+
+    for (int i = 0; i < _xm_info.n_streams; i++)
+        if (_xm_info.stream[i].width >= width &&
+            _xm_info.stream[i].height >= height &&
+            (s < 0 || _xm_info.stream[i].width < _xm_info.stream[s].width))
+            s = i;
+    return s < 0 ? 0 : s;
+}
+
 /* The video thread takes the next picture of the snapshot stream and
  * encodes it; this waits for it. */
-int xm_video_snapshot_grab(char quality, hal_jpegdata *jpeg)
+int xm_video_snapshot_grab(short width, short height, char quality,
+    hal_jpegdata *jpeg)
 {
     struct timespec deadline;
-    int ret = 0;
+    int ret = 0, s = xm_jpeg_stream(width, height);
 
     pthread_mutex_lock(&_xm_mtx);
-    if (!_xm_snap_jpeg) {
+    if (_xm_jpg_run)
+        _xm_snap_stream = s;
+    else if (s != _xm_snap_stream && _xm_info.n_streams > 0) {
+        struct xmv200_jpeg *j;
+
+        if (!xmv200_jpeg_create(&j, _xm_info.stream[s].width,
+            _xm_info.stream[s].height)) {
+            if (_xm_snap_jpeg)
+                xmv200_jpeg_destroy(_xm_snap_jpeg);
+            _xm_snap_jpeg = j;
+            _xm_snap_stream = s;
+        } else
+            HAL_WARNING("xm_venc", "No snapshot encoder for stream %d, "
+                "taking stream %d\n", s, _xm_snap_stream);
+    }
+    if (!_xm_snap_jpeg && !_xm_jpg_run) {
         pthread_mutex_unlock(&_xm_mtx);
         HAL_ERROR("xm_venc", "There is no snapshot encoder!\n");
     }
@@ -475,7 +663,8 @@ int xm_video_snapshot_grab(char quality, hal_jpegdata *jpeg)
     _xm_snap_req = 1;
 
     clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 2;
+    /* a software 1080p picture takes about a second */
+    deadline.tv_sec += _xm_jpg_run ? 5 : 2;
     while (_xm_snap_req && ret != ETIMEDOUT)
         ret = pthread_cond_timedwait(&_xm_snap_cond, &_xm_mtx, &deadline);
 
@@ -485,12 +674,18 @@ int xm_video_snapshot_grab(char quality, hal_jpegdata *jpeg)
         HAL_ERROR("xm_venc", "Taking a snapshot failed!\n");
     }
 
-    jpeg->data = malloc(_xm_snap_len);
+    if (_xm_jpg_run) {
+        /* the JPEG thread's own buffer, handed over */
+        jpeg->data = _xm_snap_out;
+        _xm_snap_out = NULL;
+    } else
+        jpeg->data = malloc(_xm_snap_len);
     if (!jpeg->data) {
         pthread_mutex_unlock(&_xm_mtx);
         HAL_ERROR("xm_venc", "Allocating the snapshot failed!\n");
     }
-    memcpy(jpeg->data, _xm_snap_buf, _xm_snap_len);
+    if (!_xm_jpg_run)
+        memcpy(jpeg->data, _xm_snap_buf, _xm_snap_len);
     jpeg->jpegSize = jpeg->length = _xm_snap_len;
     pthread_mutex_unlock(&_xm_mtx);
 
@@ -584,7 +779,7 @@ void *xm_video_thread(void)
                 else if (len > 0 && c->bound && xm_vid_cb)
                     xm_send_h26x(i, _xm_buf, len,
                         xm_state[i].payload == HAL_VIDCODEC_H265, ts);
-            } else if (c->jpeg && c->bound && xm_vid_cb) {
+            } else if (!_xm_jpg_run && c->jpeg && c->bound && xm_vid_cb) {
                 if (++c->count < c->skip) continue;
                 c->count = 0;
                 int len = xmv200_jpeg_encode(c->jpeg, &f, c->quality,
@@ -594,7 +789,10 @@ void *xm_video_thread(void)
             }
         }
 
-        if (_xm_snap_req && _xm_snap_jpeg && (int)f.chn == _xm_snap_stream) {
+        if (_xm_jpg_run)
+            xm_jpeg_offer(&f, ts);
+        else if (_xm_snap_req && _xm_snap_jpeg &&
+            (int)f.chn == _xm_snap_stream) {
             _xm_snap_len = xmv200_jpeg_encode(_xm_snap_jpeg, &f,
                 _xm_snap_quality, _xm_snap_buf, XM_SNAP_BUF);
             _xm_snap_req = 0;
