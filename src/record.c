@@ -195,6 +195,13 @@ static bool record_emit_fragment_locked(void) {
 
     pthread_mutex_lock(&mp4_mtx);
 
+    /* audio switched on or off: the segment's moov no longer matches the
+       fragments, so start a new one with the new header */
+    if (mp4_header_stale(&recordState) && !record_rotate_locked()) {
+        pthread_mutex_unlock(&mp4_mtx);
+        return false;
+    }
+
     if (!recordState.header_sent) {
         mp4_get_header(&buf);
         /* No moov until the parameter sets arrive; nothing decodable to keep. */
@@ -215,6 +222,7 @@ static bool record_emit_fragment_locked(void) {
         recordState.nals_count = 0;
         recordState.default_sample_duration = default_sample_size;
         recordState.header_sent = true;
+        recordState.header_gen = mp4_header_gen;
     }
 
     if (mp4_set_state(&recordState) != BUF_OK) {

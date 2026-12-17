@@ -12,6 +12,9 @@ unsigned short aud_bitrate = 0;
 char aud_channels = 0, aud_codec = 0, vid_framerate = 30;
 short vid_width = 1920, vid_height = 1080;
 
+uint32_t mp4_header_gen = 0;
+static char hdr_h265 = 0;
+
 char buf_pps[128];
 uint16_t buf_pps_len = 0;
 char buf_sps[128];
@@ -24,6 +27,7 @@ struct BitBuf buf_mdat;
 struct BitBuf buf_moof;
 
 enum BufError create_header(char is_h265) {
+    hdr_h265 = is_h265 & 1;
     if (buf_header.offset > 0)
         return BUF_OK;
     if (buf_sps_len == 0)
@@ -68,6 +72,8 @@ void mp4_set_config(short width, short height, char framerate, char acodec,
      * and parameter sets; without this a codec switch keeps sending the old one */
     buf_header.offset = 0;
     buf_sps_len = buf_pps_len = buf_vps_len = 0;
+    buf_aud.offset = 0;
+    mp4_header_gen++;
     last_vid_tstamp = 0;
     vid_duration = default_sample_size;
     vid_width = width;
@@ -77,6 +83,28 @@ void mp4_set_config(short width, short height, char framerate, char acodec,
     aud_bitrate = bitrate;
     aud_channels = channels;
     aud_samplerate = srate;
+}
+
+/* Audio switched on or off while video runs: the moov gets or loses its
+ * audio track at once, from the parameter sets already seen, and outputs
+ * begun with the other header can tell by mp4_header_stale() */
+void mp4_set_audio(char acodec, unsigned short bitrate, char channels,
+    unsigned int srate) {
+    if (aud_codec == acodec && aud_bitrate == bitrate &&
+        aud_channels == channels && aud_samplerate == srate)
+        return;
+    aud_codec = acodec;
+    aud_bitrate = bitrate;
+    aud_channels = channels;
+    aud_samplerate = srate;
+    buf_aud.offset = 0;
+    buf_header.offset = 0;
+    mp4_header_gen++;
+    create_header(hdr_h265);
+}
+
+bool mp4_header_stale(const struct Mp4State *state) {
+    return state->header_sent && state->header_gen != mp4_header_gen;
 }
 
 void mp4_set_sps(const char *nal_data, const uint32_t nal_len, char is_h265) {
@@ -146,6 +174,10 @@ enum BufError mp4_set_slice(const char *nal_data, const uint32_t nal_len,
 
 enum BufError mp4_ingest_audio(const char *data, const uint32_t len) {
     enum BufError err;
+    /* with no audio track in the moov, the frames would land in the mdat
+       as part of the video sample before them */
+    if (!aud_codec)
+        return BUF_OK;
     err = put(&buf_aud, data, len);
     chk_err;
 

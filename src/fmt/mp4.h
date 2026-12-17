@@ -25,10 +25,19 @@ struct Mp4State {
     uint32_t default_sample_duration;
 
     uint32_t nals_count;
+    /* the header generation this output started with: fragments made for
+       another (an audio track added or dropped) do not match its moov */
+    uint32_t header_gen;
 };
+
+extern uint32_t mp4_header_gen;
 
 void mp4_set_config(short width, short height, char framerate, char acodec,
     unsigned short bitrate, char channels, unsigned int srate);
+
+void mp4_set_audio(char acodec, unsigned short bitrate, char channels,
+    unsigned int srate);
+bool mp4_header_stale(const struct Mp4State *state);
 
 void mp4_set_sps(const char *nal_data, const uint32_t nal_len, char is_h265);
 void mp4_set_pps(const char *nal_data, const uint32_t nal_len, char is_h265);

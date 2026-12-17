@@ -538,6 +538,10 @@ void media_audio_disable(void) {
     ringbuf_destroy(&audRing);
     shine_close(mp3Enc);
 
+    pthread_mutex_lock(&mp4Mtx);
+    mp4_set_audio(HAL_AUDCODEC_UNSPEC, 0, 0, 0);
+    pthread_mutex_unlock(&mp4Mtx);
+
     switch (plat) {
 #if defined(__ARM_PCS_VFP)
         case HAL_PLATFORM_I6:  i6_audio_deinit(); break;
@@ -618,6 +622,13 @@ int media_audio_enable(void) {
             HAL_ERROR("media", "MP3 encoder initialization failed!\n");
 
         pcmSamp = shine_samples_per_pass(mp3Enc);
+
+        /* the MP4 muxer's moov gets the audio track now, not only when
+           the video encoder is next created */
+        pthread_mutex_lock(&mp4Mtx);
+        mp4_set_audio(HAL_AUDCODEC_MP3, app_config.audio_bitrate, 1,
+            app_config.audio_srate);
+        pthread_mutex_unlock(&mp4Mtx);
     }
 
     /* Set before the threads start: both loop on audioOn and leave at once

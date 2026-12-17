@@ -306,9 +306,19 @@ void send_mp4_to_client(char index, hal_vidstream *stream, char isH265) {
             if (client_fds[i].sockFd < 0) continue;
             if (client_fds[i].type != STREAM_MP4) continue;
 
+            /* audio switched on or off since this client's moov: what
+               follows would not match it, so end the stream cleanly and
+               let the player open it again */
+            if (mp4_header_stale(&client_fds[i].mp4)) {
+                send_to_client(i, (void*)"0\r\n\r\n", 5);
+                free_client(i);
+                continue;
+            }
+
             if (!client_fds[i].mp4.header_sent) {
                 struct BitBuf header_buf;
                 err = mp4_get_header(&header_buf);
+                if (!header_buf.offset) continue;
                 chk_err_continue ssize_t len_size =
                     sprintf(len_buf, "%zX\r\n", header_buf.offset);
                 if (send_to_client(i, len_buf, len_size) < 0)
@@ -322,6 +332,7 @@ void send_mp4_to_client(char index, hal_vidstream *stream, char isH265) {
                 client_fds[i].mp4.base_data_offset = header_buf.offset;
                 client_fds[i].mp4.base_media_decode_time = 0;
                 client_fds[i].mp4.header_sent = true;
+                client_fds[i].mp4.header_gen = mp4_header_gen;
                 client_fds[i].mp4.nals_count = 0;
                 client_fds[i].mp4.default_sample_duration =
                     default_sample_size;
