@@ -76,6 +76,32 @@ int main(void) {
     CHECK(onvif_respond_media2("GetProfiles", "", response, (respLen = sizeof(response), &respLen)));
     CHECK(strstr(response, "<tt:Encoding>H264</tt:Encoding>"));
 
+    /* Encoder options and configurations, which NVRs read before a channel */
+    CHECK(onvif_respond_media_extra("GetVideoEncoderConfigurationOptions",
+        "<trt:ConfigurationToken>VEC_1</trt:ConfigurationToken>", response,
+        (respLen = sizeof(response), &respLen)));
+    CHECK(strstr(response, "<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options>"));
+    CHECK(strstr(response, "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>12</tt:Max></tt:FrameRateRange>"));
+    CHECK(strstr(response, "<tt:Width>1920</tt:Width><tt:Height>1080</tt:Height>"));
+    CHECK(strstr(response, "<tt:BitrateRange><tt:Min>256</tt:Min><tt:Max>4096</tt:Max></tt:BitrateRange>"));
+    CHECK(respLen == (int)strlen(response));
+    CHECK(onvif_respond_media_extra("GetVideoEncoderConfiguration",
+        "<trt:ConfigurationToken>VEC_2</trt:ConfigurationToken>", response,
+        (respLen = sizeof(response), &respLen)));
+    CHECK(strstr(response, "<trt:Configuration token=\"VEC_2\">"));
+    CHECK(onvif_respond_media_extra("GetVideoEncoderConfigurations", "", response,
+        (respLen = sizeof(response), &respLen)));
+    CHECK(strstr(response, "token=\"VEC_1\"") && strstr(response, "token=\"VEC_2\""));
+    CHECK(onvif_respond_media_extra("GetVideoSourceConfigurations", "", response,
+        (respLen = sizeof(response), &respLen)));
+    CHECK(strstr(response, "<tt:SourceToken>VideoSource_1</tt:SourceToken>"));
+    CHECK(!onvif_respond_media_extra("GetAudioSources", "", response,
+        (respLen = sizeof(response), &respLen)));
+    CHECK(onvif_respond_media2("GetVideoEncoderConfigurationOptions", "", response,
+        (respLen = sizeof(response), &respLen)));
+    CHECK(strstr(response, "FrameRatesSupported=\"12\""));
+    CHECK(strstr(response, "<tt:Encoding>H264</tt:Encoding>"));
+
     /* The time zone: onvif.timezone, else the TZ variable, else UTC */
     app_config.onvif_timezone[0] = '\0';
     unsetenv("TZ");

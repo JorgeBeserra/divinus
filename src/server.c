@@ -756,6 +756,9 @@ void respond_request(http_request_t *req) {
                 onvif_respond_videosources((char*)response, &respLen);
                 send_onvif(req->clntFd, response, respLen);
                 return;
+            } else if (onvif_respond_media_extra(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
+                return;
             }
         } else if (EQUALS(path, "ptz_service")) {
             if (onvif_respond_ptz(action, req->payload, (char*)response, &respLen)) {

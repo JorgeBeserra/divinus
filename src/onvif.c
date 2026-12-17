@@ -878,6 +878,125 @@ bool onvif_respond_events(const char *action, const char *soap, char *response, 
     return true;
 }
 
+/* ---- Media1 configurations (ver10/media) ---- */
+#define NS_TRT "xmlns:trt=\"http://www.onvif.org/ver10/media/wsdl\""
+
+static int onvif_gop(void) {
+    return app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2;
+}
+
+/* The one encoder both profiles stream from, as a Media1 configuration */
+static int m1_vec(char *b, int max, const char *tag, int i) {
+    int n = snprintf(b, max,
+        "<%s token=\"VEC_%d\"><tt:Name>VideoEncoderConfig_%d</tt:Name><tt:UseCount>1</tt:UseCount>"
+        "<tt:Encoding>%s</tt:Encoding>"
+        "<tt:Resolution><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:Resolution>"
+        "<tt:Quality>5</tt:Quality>"
+        "<tt:RateControl><tt:FrameRateLimit>%d</tt:FrameRateLimit><tt:EncodingInterval>1</tt:EncodingInterval>"
+        "<tt:BitrateLimit>%d</tt:BitrateLimit></tt:RateControl>",
+        tag, i, i, app_config.mp4_codecH265 ? "H265" : "H264",
+        app_config.mp4_width, app_config.mp4_height,
+        app_config.mp4_fps, app_config.mp4_bitrate);
+    if (!app_config.mp4_codecH265)
+        n += snprintf(b + n, max - n,
+            "<tt:H264><tt:GovLength>%d</tt:GovLength><tt:H264Profile>Main</tt:H264Profile></tt:H264>",
+            onvif_gop());
+    n += snprintf(b + n, max - n,
+        "<tt:Multicast><tt:Address><tt:Type>IPv4</tt:Type><tt:IPv4Address>0.0.0.0</tt:IPv4Address></tt:Address>"
+        "<tt:Port>0</tt:Port><tt:TTL>0</tt:TTL><tt:AutoStart>false</tt:AutoStart></tt:Multicast>"
+        "<tt:SessionTimeout>PT60S</tt:SessionTimeout></%s>", tag);
+    return n;
+}
+
+static int m1_vsc(char *b, int max, const char *tag) {
+    return snprintf(b, max,
+        "<%s token=\"VSC_1\"><tt:Name>VideoSourceConfig_1</tt:Name><tt:UseCount>2</tt:UseCount>"
+        "<tt:SourceToken>VideoSource_1</tt:SourceToken>"
+        "<tt:Bounds x=\"0\" y=\"0\" width=\"%d\" height=\"%d\"/></%s>",
+        tag, app_config.mp4_width, app_config.mp4_height, tag);
+}
+
+/* "VEC_2" in the request: the sub profile's configuration, else the main's */
+static int vec_index(const char *soap) {
+    return soap && (strstr(soap, ">VEC_2<") || strstr(soap, ">001<")) ? 2 : 1;
+}
+
+/* What the encoder takes: the stream's own size, rate and GOP; the bitrate
+   from a quarter to four times the configured one. NVRs read this before
+   they show or set a channel's encoding (and some stop without it). */
+bool onvif_respond_media_extra(const char *action, const char *soap, char *response, int *respLen) {
+    char body[4096];
+    int n = 0, max = sizeof(body);
+    int fps = app_config.mp4_fps ? app_config.mp4_fps : 1;
+    int kbps = app_config.mp4_bitrate ? app_config.mp4_bitrate : 1024;
+
+    if (!app_config.mp4_enable)
+        return false;
+
+    if (EQUALS(action, "GetVideoEncoderConfigurationOptions")) {
+        n += snprintf(body + n, max - n,
+            "<trt:GetVideoEncoderConfigurationOptionsResponse><trt:Options>"
+            "<tt:QualityRange><tt:Min>1</tt:Min><tt:Max>6</tt:Max></tt:QualityRange>");
+        if (!app_config.mp4_codecH265) {
+            static const char h264[] =
+                "<tt:H264><tt:ResolutionsAvailable><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:ResolutionsAvailable>"
+                "<tt:GovLengthRange><tt:Min>1</tt:Min><tt:Max>%d</tt:Max></tt:GovLengthRange>"
+                "<tt:FrameRateRange><tt:Min>1</tt:Min><tt:Max>%d</tt:Max></tt:FrameRateRange>"
+                "<tt:EncodingIntervalRange><tt:Min>1</tt:Min><tt:Max>1</tt:Max></tt:EncodingIntervalRange>"
+                "<tt:H264ProfilesSupported>Main</tt:H264ProfilesSupported>%s</tt:H264>";
+            char range[160];
+            int gmax = MAX(onvif_gop(), fps * 10);
+            n += snprintf(body + n, max - n, h264, app_config.mp4_width, app_config.mp4_height,
+                gmax, fps, "");
+            snprintf(range, sizeof(range),
+                "<tt:BitrateRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:BitrateRange>",
+                MAX(kbps / 4, 64), kbps * 4);
+            n += snprintf(body + n, max - n, "<tt:Extension>");
+            n += snprintf(body + n, max - n, h264, app_config.mp4_width, app_config.mp4_height,
+                gmax, fps, range);
+            n += snprintf(body + n, max - n, "</tt:Extension>");
+        }
+        snprintf(body + n, max - n, "</trt:Options></trt:GetVideoEncoderConfigurationOptionsResponse>");
+    } else if (EQUALS(action, "GetVideoEncoderConfigurations") ||
+        EQUALS(action, "GetCompatibleVideoEncoderConfigurations")) {
+        const char *resp = EQUALS(action, "GetVideoEncoderConfigurations") ?
+            "GetVideoEncoderConfigurationsResponse" : "GetCompatibleVideoEncoderConfigurationsResponse";
+        n += snprintf(body + n, max - n, "<trt:%s>", resp);
+        n += m1_vec(body + n, max - n, "trt:Configurations", 1);
+        n += m1_vec(body + n, max - n, "trt:Configurations", 2);
+        snprintf(body + n, max - n, "</trt:%s>", resp);
+    } else if (EQUALS(action, "GetVideoEncoderConfiguration")) {
+        n += snprintf(body + n, max - n, "<trt:GetVideoEncoderConfigurationResponse>");
+        n += m1_vec(body + n, max - n, "trt:Configuration", vec_index(soap));
+        snprintf(body + n, max - n, "</trt:GetVideoEncoderConfigurationResponse>");
+    } else if (EQUALS(action, "GetVideoSourceConfigurations") ||
+        EQUALS(action, "GetCompatibleVideoSourceConfigurations")) {
+        const char *resp = EQUALS(action, "GetVideoSourceConfigurations") ?
+            "GetVideoSourceConfigurationsResponse" : "GetCompatibleVideoSourceConfigurationsResponse";
+        n += snprintf(body + n, max - n, "<trt:%s>", resp);
+        n += m1_vsc(body + n, max - n, "trt:Configurations");
+        snprintf(body + n, max - n, "</trt:%s>", resp);
+    } else if (EQUALS(action, "GetVideoSourceConfiguration")) {
+        n += snprintf(body + n, max - n, "<trt:GetVideoSourceConfigurationResponse>");
+        n += m1_vsc(body + n, max - n, "trt:Configuration");
+        snprintf(body + n, max - n, "</trt:GetVideoSourceConfigurationResponse>");
+    } else if (EQUALS(action, "GetVideoSourceConfigurationOptions")) {
+        snprintf(body, max,
+            "<trt:GetVideoSourceConfigurationOptionsResponse><trt:Options>"
+            "<tt:BoundsRange><tt:XRange><tt:Min>0</tt:Min><tt:Max>0</tt:Max></tt:XRange>"
+            "<tt:YRange><tt:Min>0</tt:Min><tt:Max>0</tt:Max></tt:YRange>"
+            "<tt:WidthRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:WidthRange>"
+            "<tt:HeightRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:HeightRange></tt:BoundsRange>"
+            "<tt:VideoSourceTokensAvailable>VideoSource_1</tt:VideoSourceTokensAvailable>"
+            "</trt:Options></trt:GetVideoSourceConfigurationOptionsResponse>",
+            app_config.mp4_width, app_config.mp4_width, app_config.mp4_height, app_config.mp4_height);
+    } else
+        return false;
+
+    onvif_wrap(response, respLen, NS_TRT, body);
+    return true;
+}
+
 /* ---- Media2 (ver20/media) ---- */
 #define NS_TR2 "xmlns:tr2=\"http://www.onvif.org/ver20/media/wsdl\""
 
@@ -967,6 +1086,20 @@ bool onvif_respond_media2(const char *action, const char *soap, char *response, 
         n += snprintf(body + n, max - n, "<tr2:GetVideoEncoderConfigurationsResponse>");
         n += m2_vec(body + n, max - n, "tr2:Configurations", 1);
         snprintf(body + n, max - n, "</tr2:GetVideoEncoderConfigurationsResponse>");
+    } else if (EQUALS(action, "GetVideoEncoderConfigurationOptions")) {
+        int fps = app_config.mp4_fps ? app_config.mp4_fps : 1;
+        int kbps = app_config.mp4_bitrate ? app_config.mp4_bitrate : 1024;
+        snprintf(body, max,
+            "<tr2:GetVideoEncoderConfigurationOptionsResponse>"
+            "<tr2:Options GovLengthRange=\"1 %d\" FrameRatesSupported=\"%d\" ProfilesSupported=\"Main\" "
+            "ConstantBitRateSupported=\"true\"><tt:Encoding>%s</tt:Encoding>"
+            "<tt:QualityRange><tt:Min>1</tt:Min><tt:Max>6</tt:Max></tt:QualityRange>"
+            "<tt:ResolutionsAvailable><tt:Width>%d</tt:Width><tt:Height>%d</tt:Height></tt:ResolutionsAvailable>"
+            "<tt:BitrateRange><tt:Min>%d</tt:Min><tt:Max>%d</tt:Max></tt:BitrateRange>"
+            "</tr2:Options></tr2:GetVideoEncoderConfigurationOptionsResponse>",
+            MAX(app_config.mp4_gop ? (int)app_config.mp4_gop : fps * 2, fps * 10), fps,
+            app_config.mp4_codecH265 ? "H265" : "H264",
+            app_config.mp4_width, app_config.mp4_height, MAX(kbps / 4, 64), kbps * 4);
     } else if (EQUALS(action, "GetServiceCapabilities")) {
         snprintf(body, max, "<tr2:GetServiceCapabilitiesResponse><tr2:Capabilities SnapshotUri=\"true\" Rotation=\"false\" "
             "VideoSourceMode=\"false\" OSD=\"false\" Mask=\"false\" SourceMask=\"false\">"
