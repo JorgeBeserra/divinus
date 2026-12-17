@@ -27,6 +27,7 @@
 #include "media.h"
 #include "network.h"
 #include "night.h"
+#include "onvif.h"
 #include "record.h"
 #include "region.h"
 #include "watchdog.h"

@@ -128,6 +128,10 @@ int app_config_save(void) {
     fprintf(file, "  enable_auth: %s\n", app_config.onvif_enable_auth ? "true" : "false");
     fprintf(file, "  auth_user: %s\n", app_config.onvif_auth_user);
     fprintf(file, "  auth_pass: %s\n", app_config.onvif_auth_pass);
+    fprintf(file, "  set_time: %s\n", app_config.onvif_set_time ? "true" : "false");
+    fprintf(file, "  xm_stream_uri: %s\n", app_config.onvif_xm_stream_uri ? "true" : "false");
+    if (app_config.onvif_timezone[0])
+        fprintf(file, "  timezone: %s\n", app_config.onvif_timezone);
 
     fprintf(file, "rtsp:\n");
     fprintf(file, "  enable: %s\n", app_config.rtsp_enable ? "true" : "false");
@@ -244,6 +248,9 @@ enum ConfigError app_config_parse(void) {
     app_config.onvif_enable_auth = false;
     app_config.onvif_auth_user[0] = '\0';
     app_config.onvif_auth_pass[0] = '\0';
+    app_config.onvif_set_time = false;
+    app_config.onvif_xm_stream_uri = false;
+    app_config.onvif_timezone[0] = '\0';
 
     app_config.rtsp_enable = false;
     app_config.rtsp_port = 554;
@@ -455,6 +462,10 @@ enum ConfigError app_config_parse(void) {
             &ini, "onvif", "auth_user", app_config.onvif_auth_user);
         parse_param_value(
             &ini, "onvif", "auth_pass", app_config.onvif_auth_pass);
+        parse_bool(&ini, "onvif", "set_time", &app_config.onvif_set_time);
+        parse_bool(&ini, "onvif", "xm_stream_uri", &app_config.onvif_xm_stream_uri);
+        parse_param_value_n(&ini, "onvif", "timezone",
+            app_config.onvif_timezone, sizeof(app_config.onvif_timezone));
     }
 
     parse_bool(&ini, "record", "enable", &app_config.record_enable);
