@@ -28,6 +28,8 @@ onvif:
   enable_auth: false
   auth_user: admin
   auth_pass: 12345
+  set_time: false
+  xm_stream_uri: false
 
 rtsp:
   enable: true

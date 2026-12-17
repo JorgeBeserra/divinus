@@ -153,6 +153,24 @@ static void send_and_close(int client_fd, char *buf, ssize_t size) {
     close_socket_fd(client_fd);
 }
 
+/* SOAP clients built on gSOAP want a Content-Length: add it to a reply that
+   has none, before the blank line that ends the header */
+static void send_onvif(int client_fd, char *buf, ssize_t size) {
+    char *end = strstr(buf, "\r\n\r\n");
+    if (!end || strstr(buf, "Content-Length")) {
+        send_and_close(client_fd, buf, size);
+        return;
+    }
+    char head[256];
+    int hlen = end - buf;
+    ssize_t blen = size - hlen - 4;
+    if (hlen > (int)sizeof(head) - 40) hlen = sizeof(head) - 40;
+    memcpy(head, buf, hlen);
+    hlen += sprintf(head + hlen, "\r\nContent-Length: %zd\r\n\r\n", blen);
+    send_to_fd(client_fd, head, hlen);
+    send_and_close(client_fd, end + 4, blen);
+}
+
 void send_http_error(int fd, int code) {
     const char *desc = "\0", *msg = "Unspecified";
     char buffer[256];
@@ -637,7 +655,7 @@ static bool cross_site_request(void) {
 }
 
 void respond_request(http_request_t *req) {
-    char response[8192] = {0};
+    char response[16384] = {0};
     int respLen = 0;
 
     if (req->clntFd < 0) return;
@@ -659,6 +677,13 @@ void respond_request(http_request_t *req) {
         char *action = onvif_extract_soap_action(req->payload);
         HAL_INFO("onvif", "%sAction: %s%s\n",
             HAL_COLOR("\x1b[32m"), action ? action : "(none)", HAL_COLOR("\x1b[0m"));
+#ifdef DEBUG
+        if (req->payload) {
+            const char *b = strstr(req->payload, "Header");
+            if (!b) b = strstr(req->payload, "Body");
+            HAL_INFO("onvif", "%s %s\n%.2000s\n", path, req->method, b ? b : req->payload);
+        }
+#endif
         if (!action) {
             send_http_error(req->clntFd, 400);
             return;
@@ -673,46 +698,79 @@ void respond_request(http_request_t *req) {
                 "WWW-Authenticate: Digest realm=\"Access the camera services\"\r\n"
                 "Connection: close\r\n\r\n%s",
                 badauthxml);
-            send_and_close(req->clntFd, response, respLen);
+            send_onvif(req->clntFd, response, respLen);
             return;
         }
 
         if (EQUALS(path, "device_service")) {
             if (EQUALS(action, "GetCapabilities")) {
                 onvif_respond_capabilities((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetDeviceInformation")) {
                 onvif_respond_deviceinfo((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            } else if (onvif_respond_device_extra(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            } else if (EQUALS(action, "SetSystemDateAndTime") && app_config.onvif_set_time) {
+                onvif_set_systemtime(req->payload);
+                respLen = sprintf(response, "%s<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+                    "xmlns:tds=\"http://www.onvif.org/ver10/device/wsdl\"><s:Body>"
+                    "<tds:SetSystemDateAndTimeResponse/></s:Body></s:Envelope>", onvifgood);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetSystemDateAndTime")) {
                 onvif_respond_systemtime((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            }
+        } else if (EQUALS(path, "media2_service") ||
+            (EQUALS(path, "media_service") && onvif_is_media2(req->payload, action))) {
+            if (onvif_respond_media2(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
                 return;
             }
         } else if (EQUALS(path, "media_service")) {
             if (EQUALS(action, "GetProfiles")) {
                 onvif_respond_mediaprofiles((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            } else if (EQUALS(action, "GetProfile")) {
+                onvif_respond_mediaprofile_one((char*)response, &respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetSnapshotUri")) {
                 onvif_respond_snapshot((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetStreamUri")) {
                 onvif_respond_stream((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             } else if (EQUALS(action, "GetVideoSources")) {
                 onvif_respond_videosources((char*)response, &respLen);
-                send_and_close(req->clntFd, response, respLen);
+                send_onvif(req->clntFd, response, respLen);
                 return;
             }
         }
 
+        /* events, wherever they are sent (one VMS posts them to the device service) */
+        if (onvif_respond_events(action, req->payload, (char*)response, &respLen)) {
+            send_onvif(req->clntFd, response, respLen);
+            return;
+        }
+
+        /* SetSystemDateAndTime is only taken with onvif.set_time: the Multi
+           GIGA VMS, told it worked, reads the clock back and keeps setting it
+           while the camera keeps NTP time */
+
         if (!EMPTY(action))
             HAL_WARNING("server", "Unknown ONVIF request: %s->%s\n", path, action);
+        /* A bare 501, not a SOAP fault: the Multi GIGA VMS stops at a fault
+           and goes on after a 501 */
         send_http_error(req->clntFd, 501);
         return;
     }
