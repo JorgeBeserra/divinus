@@ -82,9 +82,21 @@ void xm_audio_deinit(void)
 
 int xm_audio_init(int samplerate)
 {
+    unsigned int rate;
+
     _xm_aud_rate = samplerate ? samplerate : 8000;
     if (xmv200_audio_open(_xm_aud_rate, 1, 0))
-        HAL_ERROR("xm_aud", "Opening the audio input failed!\n");
+        HAL_ERROR("xm_aud", "Opening the audio input failed! (are acodec.ko "
+            "and i2s.ko loaded?)\n");
+    /* The XM232's codec runs at 8 or 16 kHz only, and i2s.ko keeps its
+     * rate when asked for another: samples labelled with a rate they were
+     * not taken at play too fast or too slow */
+    rate = xmv200_audio_rate();
+    if (rate && rate != _xm_aud_rate) {
+        xmv200_audio_close();
+        HAL_ERROR("xm_aud", "The audio input runs at %u Hz, not %u: set "
+            "audio.srate to it\n", rate, _xm_aud_rate);
+    }
     xmv200_audio_set_gain(80);
 
     return EXIT_SUCCESS;
