@@ -14,7 +14,7 @@ start() {
 	MS=$(printf "0x%x" $((0x80000000 + MEM_OS*0x100000))); ML=$(printf "0x%x" $(((64-MEM_OS)*0x100000 - 0x9000)))
 	M=$ST/var/modules
 	insmod $M/i2c.ko && insmod $M/mmz.ko mmz_start=$MS mmz_size=$ML && insmod $M/vb.ko && insmod $M/sys.ko && insmod $M/log.ko && insmod $M/ddr.ko && insmod $M/isp.ko && insmod $M/vi_mu.ko sensor_max=2 mode=0 line=0 && insmod $M/rgn.ko && insmod $M/venc.ko && insmod $M/hevc.ko && echo "ptz: modulos ok"
-	insmod /lib/modules/$(uname -r)/xiongmai/adc.ko; insmod $D/kmotor.ko IIC_SCL=10 IIC_SDA=35 IIC_EN=90 pin_antitone1=2 auto_test=0
+	insmod /lib/modules/$(uname -r)/xiongmai/adc.ko; insmod $D/kmotor.ko IIC_SCL=10 IIC_SDA=35 IIC_EN=90 pin_antitone1=3 auto_test=0
 	mdev -s 2>/dev/null
 	$D/mmzreset
 	for p in proc sys dev; do mount --bind /$p $ST/$p; done
