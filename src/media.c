@@ -608,6 +608,26 @@ int media_audio_enable(void) {
         HAL_ERROR("media", "Audio initialization failed with %#x!\n%s\n",
             ret, errstr(ret));
 
+    if (shine_check_config(app_config.audio_srate, app_config.audio_bitrate) < 0) {
+        /* MPEG-2 and 2.5 (24 kHz and under) stop at 160 kbps and shine's
+           tables lower still, so a bitrate meant for 48 kHz has no frame
+           at 8 kHz: take the nearest one below that the rate has */
+        static const unsigned short rates[] = { 320, 256, 224, 192, 160, 128,
+            112, 96, 80, 64, 56, 48, 40, 32, 24, 16, 8 };
+        unsigned int fallback = 0;
+        for (int i = 0; i < sizeof(rates) / sizeof(*rates); i++) {
+            if (shine_check_config(app_config.audio_srate, rates[i]) < 0)
+                continue;
+            fallback = rates[i];
+            if (rates[i] <= app_config.audio_bitrate) break;
+        }
+        if (fallback) {
+            HAL_WARNING("media", "MP3 has no %u kbps at %u Hz, using %u kbps\n",
+                app_config.audio_bitrate, app_config.audio_srate, fallback);
+            app_config.audio_bitrate = fallback;
+        }
+    }
+
     if (shine_check_config(app_config.audio_srate, app_config.audio_bitrate) < 0)
         HAL_ERROR("media", "MP3 samplerate/bitrate configuration is unsupported!\n");
     else {
