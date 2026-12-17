@@ -20,6 +20,9 @@
 #include "hisi/v2_hal.h"
 #include "hisi/v3_hal.h"
 #include "hisi/v4_hal.h"
+#if defined(HAL_XM)
+#include "xm/xm_hal.h"
+#endif
 #if __ARM_ARCH == 6
 #include "fhan/f1_hal.h"
 #include "fhan/f2_hal.h"

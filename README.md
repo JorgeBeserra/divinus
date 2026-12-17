@@ -48,6 +48,7 @@ In spite of these design choices, Divinus boasts numerous features that cater to
 | infinity6c[^18]         | ✔️           | ✔️           | ✔️          | ✔️          | ✔️                |
 | mercury6[^19]           | ✔️           | ✔️           | ✔️          | ✔️          | ✔️                |
 | sun8iw21p1[^20]         | ↻            | ↻            | ↻           | ↻           | ↻                 |
+| XM232[^21]              | ↻            | ↻            | ↻           | ✔️          | ↻                 |
 
 _✔️ - supported, ↻ - in development, ✗ - unsupported, ⁿ/ₐ - not supported by hardware_
 
@@ -73,6 +74,7 @@ _* At the moment, text, RGB or bitfield bitmaps and PNG overlays are handled, mo
 [^18]: SSC377\(D/DE/QE\) and SSC378\[DE/QE\]
 [^19]: SSC359G
 [^20]: V851S\(E\) and V853
+[^21]: Xiongmai V200 series over OpenIPC's libxmv200, a build of its own (`./build.sh xm232`, see [doc/xiongmai.md](doc/xiongmai.md))
 
 
 ### Documentation

@@ -24,6 +24,9 @@ void hal_identify(void) {
     if (i3_system_identify()) return;
     if (rk_system_identify()) return;
 #elif defined(__arm__) && !defined(__ARM_PCS_VFP)
+#if defined(HAL_XM)
+    if (xm_system_identify()) return;
+#endif
 #if __ARM_ARCH == 6
     if (f1_system_identify()) return;
     if (f2_system_identify()) return;
