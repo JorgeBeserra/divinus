@@ -1,4 +1,5 @@
 #include "onvif.h"
+#include "ptz.h"
 
 IMPORT_STR(.rodata, "../res/onvif/capabilities.xml", capabilitiesxml);
 extern const char capabilitiesxml[];
@@ -369,7 +370,7 @@ void onvif_respond_mediaprofiles(char *response, int *respLen) {
             profileCnt + 1, profileCnt + 1,
             app_config.mp4_codecH265 ? "H265" : "H264",
             app_config.mp4_width, app_config.mp4_height,
-            app_config.mp4_fps, app_config.mp4_bitrate, app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2, "");
+            app_config.mp4_fps, app_config.mp4_bitrate, app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2, onvif_ptz_profile_conf());
         profileCnt++;
     }
 
@@ -383,7 +384,7 @@ void onvif_respond_mediaprofiles(char *response, int *respLen) {
             profileCnt + 1, profileCnt + 1,
             app_config.mp4_codecH265 ? "H265" : "H264",
             app_config.mp4_width, app_config.mp4_height,
-            app_config.mp4_fps, app_config.mp4_bitrate, app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2, "");
+            app_config.mp4_fps, app_config.mp4_bitrate, app_config.mp4_gop ? app_config.mp4_gop : app_config.mp4_fps * 2, onvif_ptz_profile_conf());
         profileCnt++;
     }
 
@@ -394,7 +395,7 @@ void onvif_respond_mediaprofiles(char *response, int *respLen) {
             app_config.mjpeg_height, app_config.mjpeg_width,
             profileCnt + 1, profileCnt + 1,
             "JPEG", app_config.mjpeg_width, app_config.mjpeg_height,
-            app_config.mjpeg_fps, app_config.mjpeg_bitrate, app_config.mjpeg_fps * 2, "");
+            app_config.mjpeg_fps, app_config.mjpeg_bitrate, app_config.mjpeg_fps * 2, onvif_ptz_profile_conf());
         profileCnt++;
     }
 
@@ -580,6 +581,145 @@ void onvif_respond_videosources(char *response, int *respLen) {
         videosourcesxml,
         framerate, width, height);
 }
+/* PTZ service, over the step motors of /dev/motor (ptz.c) */
+
+#define PTZ_SPACE_VEL "http://www.onvif.org/ver10/tptz/PanTiltSpaces/VelocityGenericSpace"
+#define PTZ_SPACE_POS "http://www.onvif.org/ver10/tptz/PanTiltSpaces/PositionGenericSpace"
+#define PTZ_SPACE_TRN "http://www.onvif.org/ver10/tptz/PanTiltSpaces/TranslationGenericSpace"
+#define PTZ_SPACE_SPD "http://www.onvif.org/ver10/tptz/PanTiltSpaces/GenericSpeedSpace"
+
+static const char ptzhead[] =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\" "
+    "xmlns:tptz=\"http://www.onvif.org/ver20/ptz/wsdl\" xmlns:tt=\"http://www.onvif.org/ver10/schema\">"
+    "<s:Body>";
+static const char ptztail[] = "</s:Body></s:Envelope>";
+
+static const char ptzconf[] =
+    "<tt:Name>PTZ</tt:Name><tt:UseCount>1</tt:UseCount>"
+    "<tt:NodeToken>PTZNode_1</tt:NodeToken>"
+    "<tt:DefaultAbsolutePantTiltPositionSpace>" PTZ_SPACE_POS "</tt:DefaultAbsolutePantTiltPositionSpace>"
+    "<tt:DefaultRelativePanTiltTranslationSpace>" PTZ_SPACE_TRN "</tt:DefaultRelativePanTiltTranslationSpace>"
+    "<tt:DefaultContinuousPanTiltVelocitySpace>" PTZ_SPACE_VEL "</tt:DefaultContinuousPanTiltVelocitySpace>"
+    "<tt:DefaultPTZSpeed><tt:PanTilt x=\"0.5\" y=\"0.5\" space=\"" PTZ_SPACE_SPD "\"/></tt:DefaultPTZSpeed>"
+    "<tt:DefaultPTZTimeout>PT10S</tt:DefaultPTZTimeout>"
+    "<tt:PanTiltLimits><tt:Range><tt:URI>" PTZ_SPACE_POS "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:Range></tt:PanTiltLimits>";
+
+static const char ptzspaces[] =
+    "<tt:AbsolutePanTiltPositionSpace><tt:URI>" PTZ_SPACE_POS "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:AbsolutePanTiltPositionSpace>"
+    "<tt:RelativePanTiltTranslationSpace><tt:URI>" PTZ_SPACE_TRN "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:RelativePanTiltTranslationSpace>"
+    "<tt:ContinuousPanTiltVelocitySpace><tt:URI>" PTZ_SPACE_VEL "</tt:URI>"
+    "<tt:XRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:XRange>"
+    "<tt:YRange><tt:Min>-1</tt:Min><tt:Max>1</tt:Max></tt:YRange></tt:ContinuousPanTiltVelocitySpace>"
+    "<tt:PanTiltSpeedSpace><tt:URI>" PTZ_SPACE_SPD "</tt:URI>"
+    "<tt:XRange><tt:Min>0</tt:Min><tt:Max>1</tt:Max></tt:XRange></tt:PanTiltSpeedSpace>";
+
+const char *onvif_ptz_profile_conf(void) {
+    static char conf[2048];
+    if (!ptz_available()) return "";
+    snprintf(conf, sizeof(conf),
+        "        <tt:PTZConfiguration token=\"PTZC_1\">%s</tt:PTZConfiguration>\n", ptzconf);
+    return conf;
+}
+
+/* x="..." and y="..." of the first <...PanTilt .../> in the body */
+static bool onvif_ptz_pantilt(const char *soap, const char *within, float *x, float *y) {
+    const char *p = soap;
+    if (within && !(p = strstr(p, within))) return false;
+    if (!(p = strstr(p, "PanTilt"))) return false;
+    const char *end = strchr(p, '>');
+    if (!end) return false;
+    const char *px = strstr(p, " x=\""), *py = strstr(p, " y=\"");
+    *x = (px && px < end) ? strtof(px + 4, NULL) : 0;
+    *y = (py && py < end) ? strtof(py + 4, NULL) : 0;
+    return true;
+}
+
+static float ptz_norm(int v, int max) {
+    return max > 0 ? 2.0f * v / max - 1.0f : 0;
+}
+
+static int ptz_denorm(float v, int max) {
+    if (v < -1) v = -1;
+    if (v > 1) v = 1;
+    return (int)((v + 1.0f) * max / 2);
+}
+
+bool onvif_respond_ptz(const char *action, const char *soap, char *response, int *respLen) {
+    char body[4096];
+    int n = -1;
+    float x, y;
+    ptz_state st;
+
+    if (EQUALS(action, "GetServiceCapabilities")) {
+        n = snprintf(body, sizeof(body), "<tptz:GetServiceCapabilitiesResponse>"
+            "<tptz:Capabilities EFlip=\"false\" Reverse=\"false\" GetCompatibleConfigurations=\"false\" MoveStatus=\"true\" StatusPosition=\"true\"/>"
+            "</tptz:GetServiceCapabilitiesResponse>");
+    } else if (EQUALS(action, "GetNodes") || EQUALS(action, "GetNode")) {
+        n = snprintf(body, sizeof(body),
+            "<tptz:%sResponse><tptz:PTZNode token=\"PTZNode_1\" FixedHomePosition=\"true\">"
+            "<tt:Name>PTZNode_1</tt:Name><tt:SupportedPTZSpaces>%s</tt:SupportedPTZSpaces>"
+            "<tt:MaximumNumberOfPresets>0</tt:MaximumNumberOfPresets><tt:HomeSupported>true</tt:HomeSupported>"
+            "</tptz:PTZNode></tptz:%sResponse>",
+            action, ptzspaces, action);
+    } else if (EQUALS(action, "GetConfigurations") || EQUALS(action, "GetConfiguration")) {
+        n = snprintf(body, sizeof(body),
+            "<tptz:%sResponse><tptz:PTZConfiguration token=\"PTZC_1\">%s</tptz:PTZConfiguration></tptz:%sResponse>",
+            action, ptzconf, action);
+    } else if (EQUALS(action, "GetConfigurationOptions")) {
+        n = snprintf(body, sizeof(body),
+            "<tptz:GetConfigurationOptionsResponse><tptz:PTZConfigurationOptions>"
+            "<tt:Spaces>%s</tt:Spaces><tt:PTZTimeout><tt:Min>PT1S</tt:Min><tt:Max>PT60S</tt:Max></tt:PTZTimeout>"
+            "</tptz:PTZConfigurationOptions></tptz:GetConfigurationOptionsResponse>", ptzspaces);
+    } else if (EQUALS(action, "ContinuousMove")) {
+        if (!onvif_ptz_pantilt(soap, "Velocity", &x, &y)) x = y = 0;
+        ptz_move(x, y);
+        n = snprintf(body, sizeof(body), "<tptz:ContinuousMoveResponse/>");
+    } else if (EQUALS(action, "Stop")) {
+        ptz_stop();
+        n = snprintf(body, sizeof(body), "<tptz:StopResponse/>");
+    } else if (EQUALS(action, "AbsoluteMove")) {
+        if (!ptz_status(&st) && onvif_ptz_pantilt(soap, "Position", &x, &y))
+            ptz_goto(ptz_denorm(x, st.max_x), ptz_denorm(y, st.max_y));
+        n = snprintf(body, sizeof(body), "<tptz:AbsoluteMoveResponse/>");
+    } else if (EQUALS(action, "RelativeMove")) {
+        if (!ptz_status(&st) && onvif_ptz_pantilt(soap, "Translation", &x, &y))
+            ptz_goto(st.x + (int)(x * st.max_x / 2), st.y + (int)(y * st.max_y / 2));
+        n = snprintf(body, sizeof(body), "<tptz:RelativeMoveResponse/>");
+    } else if (EQUALS(action, "GotoHomePosition")) {
+        if (!ptz_status(&st)) ptz_goto(st.max_x / 2, st.max_y / 2);
+        n = snprintf(body, sizeof(body), "<tptz:GotoHomePositionResponse/>");
+    } else if (EQUALS(action, "GetPresets")) {
+        n = snprintf(body, sizeof(body), "<tptz:GetPresetsResponse/>");
+    } else if (EQUALS(action, "GetStatus")) {
+        if (ptz_status(&st)) memset(&st, 0, sizeof(st));
+        char now[32];
+        time_t t = time(NULL);
+        strftime(now, sizeof(now), "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+        n = snprintf(body, sizeof(body),
+            "<tptz:GetStatusResponse><tptz:PTZStatus>"
+            "<tt:Position><tt:PanTilt x=\"%.3f\" y=\"%.3f\" space=\"" PTZ_SPACE_POS "\"/></tt:Position>"
+            "<tt:MoveStatus><tt:PanTilt>%s</tt:PanTilt></tt:MoveStatus>"
+            "<tt:UtcTime>%s</tt:UtcTime></tptz:PTZStatus></tptz:GetStatusResponse>",
+            ptz_norm(st.x, st.max_x), ptz_norm(st.y, st.max_y),
+            st.action == 0xffff ? "IDLE" : "MOVING", now);
+    }
+    if (n < 0) return false;
+
+    int maxLen = *respLen;
+    int headerLen = strlen(onvifgood);
+    memcpy(response, onvifgood, headerLen);
+    *respLen = headerLen + snprintf(response + headerLen, maxLen - headerLen,
+        "%s%s%s", ptzhead, body, ptztail);
+    return true;
+}
+
 static void onvif_wrap(char *response, int *respLen, const char *ns, const char *body) {
     int maxLen = *respLen;
     int headerLen = strlen(onvifgood);
@@ -627,10 +767,15 @@ bool onvif_respond_device_extra(const char *action, const char *soap, char *resp
         n += snprintf(body + n, sizeof(body) - n, svc,
             "http://www.onvif.org/ver10/events/wsdl", address, p, "event_service",
             caps ? "<tds:Capabilities><tev:Capabilities WSSubscriptionPolicySupport=\"false\" WSPullPointSupport=\"true\" WSPausableSubscriptionManagerInterfaceSupport=\"false\"/></tds:Capabilities>" : "");
+        if (ptz_available())
+            n += snprintf(body + n, sizeof(body) - n, svc,
+                "http://www.onvif.org/ver20/ptz/wsdl", address, p, "ptz_service",
+                caps ? "<tds:Capabilities><tptz:Capabilities EFlip=\"false\" Reverse=\"false\"/></tds:Capabilities>" : "");
         snprintf(body + n, sizeof(body) - n, "</tds:GetServicesResponse>");
     } else if (EQUALS(action, "GetScopes")) {
         snprintf(body, sizeof(body), "<tds:GetScopesResponse>"
             "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/type/video_encoder</tt:ScopeItem></tds:Scopes>"
+            "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/type/ptz</tt:ScopeItem></tds:Scopes>"
             "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/Profile/Streaming</tt:ScopeItem></tds:Scopes>"
             "<tds:Scopes><tt:ScopeDef>Fixed</tt:ScopeDef><tt:ScopeItem>onvif://www.onvif.org/name/Divinus</tt:ScopeItem></tds:Scopes>"
             "</tds:GetScopesResponse>");
@@ -795,11 +940,15 @@ bool onvif_respond_media2(const char *action, const char *soap, char *response, 
                 "<tr2:Profiles token=\"000\" fixed=\"true\"><tr2:Name>MainStream</tr2:Name><tr2:Configurations>");
             n += m2_vsc(body + n, max - n, "tr2:VideoSource", 1, app_config.mp4_width, app_config.mp4_height);
             n += m2_vec(body + n, max - n, "tr2:VideoEncoder", 1);
+            if (ptz_available())
+                n += snprintf(body + n, max - n, "<tr2:PTZ token=\"PTZC_1\">%s</tr2:PTZ>", ptzconf);
             n += snprintf(body + n, max - n, "</tr2:Configurations></tr2:Profiles>");
             n += snprintf(body + n, max - n,
                 "<tr2:Profiles token=\"001\" fixed=\"true\"><tr2:Name>SubStream</tr2:Name><tr2:Configurations>");
             n += m2_vsc(body + n, max - n, "tr2:VideoSource", 1, app_config.mp4_width, app_config.mp4_height);
             n += m2_vec(body + n, max - n, "tr2:VideoEncoder", 2);
+            if (ptz_available())
+                n += snprintf(body + n, max - n, "<tr2:PTZ token=\"PTZC_1\">%s</tr2:PTZ>", ptzconf);
             n += snprintf(body + n, max - n, "</tr2:Configurations></tr2:Profiles>");
         }
         snprintf(body + n, max - n, "</tr2:GetProfilesResponse>");
@@ -821,9 +970,10 @@ bool onvif_respond_media2(const char *action, const char *soap, char *response, 
     } else if (EQUALS(action, "GetServiceCapabilities")) {
         snprintf(body, max, "<tr2:GetServiceCapabilitiesResponse><tr2:Capabilities SnapshotUri=\"true\" Rotation=\"false\" "
             "VideoSourceMode=\"false\" OSD=\"false\" Mask=\"false\" SourceMask=\"false\">"
-            "<tr2:ProfileCapabilities MaximumNumberOfProfiles=\"2\" ConfigurationsSupported=\"VideoSource VideoEncoder\"/>"
+            "<tr2:ProfileCapabilities MaximumNumberOfProfiles=\"2\" ConfigurationsSupported=\"VideoSource VideoEncoder%s\"/>"
             "<tr2:StreamingCapabilities RTSPStreaming=\"true\" RTPMulticast=\"false\" RTP_RTSP_TCP=\"true\" "
-            "NonAggregateControl=\"false\" AutoStartMulticast=\"false\"/></tr2:Capabilities></tr2:GetServiceCapabilitiesResponse>");
+            "NonAggregateControl=\"false\" AutoStartMulticast=\"false\"/></tr2:Capabilities></tr2:GetServiceCapabilitiesResponse>",
+            ptz_available() ? " PTZ" : "");
     } else if (EQUALS(action, "SetSynchronizationPoint")) {
         snprintf(body, max, "<tr2:SetSynchronizationPointResponse/>");
     } else

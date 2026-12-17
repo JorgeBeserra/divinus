@@ -6,6 +6,8 @@
 
 IMPORT_STR(.rodata, "../res/index.html", indexhtml);
 extern const char indexhtml[];
+IMPORT_STR(.rodata, "../res/ptz.html", ptzhtml);
+extern const char ptzhtml[];
 IMPORT_STR(.rodata, "../res/onvif/badauth.xml", badauthxml);
 extern const char badauthxml[];
 
@@ -755,6 +757,11 @@ void respond_request(http_request_t *req) {
                 send_onvif(req->clntFd, response, respLen);
                 return;
             }
+        } else if (EQUALS(path, "ptz_service")) {
+            if (onvif_respond_ptz(action, req->payload, (char*)response, &respLen)) {
+                send_onvif(req->clntFd, response, respLen);
+                return;
+            }
         }
 
         /* events, wherever they are sent (one VMS posts them to the device service) */
@@ -1388,6 +1395,65 @@ void respond_request(http_request_t *req) {
         send_and_close(req->clntFd, response, respLen);
         return;
     }
+    if (EQUALS(req->uri, "/api/ptz")) {
+        /* move=left|right|up|down|leftup|rightup|leftdown|rightdown|stop
+           [&speed=0.1..1], goto=x,y (half steps), home */
+        float speed = 0.5f;
+        int ret = 0;
+        char *move = NULL, *go = NULL;
+        bool home = false;
+        if (!ptz_available()) {
+            send_http_error(req->clntFd, 503);
+            return;
+        }
+        while (req->query) {
+            char *value = split(&req->query, "&");
+            if (!value || !*value) continue;
+            unescape_uri(value);
+            char *key = split(&value, "=");
+            if (!key || !*key) continue;
+            if (EQUALS(key, "home")) home = true;
+            if (!value || !*value) continue;
+            if (EQUALS(key, "move")) move = value;
+            else if (EQUALS(key, "goto")) go = value;
+            else if (EQUALS(key, "speed")) {
+                float v = strtof(value, NULL);
+                if (v > 0 && v <= 1) speed = v;
+            }
+        }
+        if (move) {
+            float px = 0, ty = 0;
+            if (CONTAINS(move, "left")) px = -speed;
+            if (CONTAINS(move, "right")) px = speed;
+            if (CONTAINS(move, "up")) ty = speed;
+            if (CONTAINS(move, "down")) ty = -speed;
+            ret = ptz_move(px, ty);
+        } else if (go) {
+            int gx, gy;
+            if (sscanf(go, "%d,%d", &gx, &gy) == 2) ret = ptz_goto(gx, gy);
+        } else if (home) {
+            ptz_state h;
+            if (!ptz_status(&h)) ret = ptz_goto(h.max_x / 2, h.max_y / 2);
+        }
+        ptz_state st = {0};
+        ptz_status(&st);
+        respLen = sprintf(response,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/json;charset=UTF-8\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "{\"ok\":%s,\"moving\":%s,\"x\":%d,\"y\":%d,\"max_x\":%d,\"max_y\":%d}",
+            ret ? "false" : "true", st.action != 0xffff ? "true" : "false",
+            st.x, st.y, st.max_x, st.max_y);
+        send_and_close(req->clntFd, response, respLen);
+        return;
+    }
+
+    if (EQUALS(req->uri, "/ptz") || EQUALS(req->uri, "/ptz.html")) {
+        send_html(req->clntFd, ptzhtml);
+        return;
+    }
+
     if (EQUALS(req->uri, "/api/night")) {
         if (req->query) {
             char *remain;
